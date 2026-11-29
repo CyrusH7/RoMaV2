@@ -95,9 +95,11 @@ def filter_verified_tracks(db, names, pairs, ids, store):
     return pair_counts, int((~mask).sum())
 
 
-def track_component_sizes(model):
+def track_component_sizes(model, *, excluded_points=()):
     components = DisjointSet(model.reg_image_ids())
-    for point in model.points3D.values():
+    for point_id, point in model.points3D.items():
+        if point_id in excluded_points:
+            continue
         elements = point.track.elements
         for element in elements[1:]:
             components.merge(elements[0].image_id, element.image_id)

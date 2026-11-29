@@ -111,6 +111,14 @@ def main():
     )
     parser.add_argument("--prior-iterations", type=int, default=3)
     parser.add_argument(
+        "--depth-priors",
+        type=Path,
+        help="Directory of RGB-aligned optical-axis depth maps in metres (IMAGE_NAME.npy). "
+        "Enables depth match BA, track depth completion and free-space filtering "
+        "with --incremental-prior or --joint-prior-ba.",
+    )
+    parser.add_argument("--depth-sigma-m", type=float, default=0.05)
+    parser.add_argument(
         "--single-camera",
         action="store_true",
         help="Share one camera when estimating intrinsics for a single RGB stream",
@@ -198,6 +206,8 @@ def main():
         registration_iterations=args.registration_iterations,
         refine_initial_pose=args.refine_initial_pose,
         prior_iterations=args.prior_iterations,
+        depth_priors=args.depth_priors,
+        depth_sigma_m=args.depth_sigma_m,
         joint_prior_ba=args.joint_prior_ba,
         camera_model=args.camera_model,
         single_camera=args.single_camera,

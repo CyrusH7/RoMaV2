@@ -5,7 +5,6 @@ from scipy.sparse import coo_matrix, diags
 from scipy.sparse.linalg import spsolve
 from scipy.spatial.transform import Rotation
 
-
 # Dense, pairwise matches in the same image share sources of error. Cap their
 # total weight so denser sampling does not silently weaken a pose measurement.
 MAX_VISUAL_WEIGHT_PER_IMAGE = 16
@@ -17,7 +16,24 @@ def _skew(v):
     return np.stack((o, -z, y, z, o, -x, -y, x, o), axis=1).reshape(-1, 3, 3)
 
 
-def adjust(model, images, priors, rotation_sigma, pixel_sigma, iterations):
+def _depth_derivative(camera_points, rotation_rows):
+    rotation = -_skew(camera_points)[:, 2, :]
+    return np.column_stack((rotation, -rotation_rows, rotation_rows))
+
+
+def adjust(
+    model,
+    images,
+    priors,
+    rotation_sigma,
+    pixel_sigma,
+    iterations,
+    *,
+    depth_priors=None,
+    depth_sigma_m=0.05,
+    depth_report=None,
+    transfers=None,
+):
     import pycolmap
 
     ids = list(model.points3D)
@@ -32,6 +48,22 @@ def adjust(model, images, priors, rotation_sigma, pixel_sigma, iterations):
     if not observations:
         return False
     view, point, pixels = map(np.asarray, zip(*observations))
+    del observations, indices
+    refine_poses = depth_priors is None
+    depth_index = np.empty(0, dtype=int)
+    if depth_priors is not None:
+        from .depth import complete_track_depths, sample_depth_priors
+
+        samples = sample_depth_priors(depth_priors, images, model.cameras, view, pixels)
+        completed = complete_track_depths(
+            depth_priors, images, view, pixels, point, samples, depth_sigma_m
+        )
+        if depth_report is not None:
+            depth_report["completed_tracks"] = completed
+        depth_index = np.flatnonzero(np.isfinite(samples))
+        if not len(depth_index):
+            raise ValueError("No registered observations have valid metric depth")
+        measured_depth = samples[depth_index]
     k = np.array([model.cameras[im.camera_id].params for im in images])[view]
     focal, principal = k[:, :2], k[:, 2:]
     rotations = np.array([im.cam_from_world().rotation.matrix() for im in images])
@@ -49,9 +81,21 @@ def adjust(model, images, priors, rotation_sigma, pixel_sigma, iterations):
     row = np.broadcast_to(rows, (len(view), 2, 9)).ravel()
     col = np.broadcast_to(columns[:, None], (len(view), 2, 9)).ravel()
     pose_rows = rows.size + np.arange(6 * n).reshape(n, 6, 1)
+    pose_end = rows.size + 6 * n
+    depth_views = view[depth_index]
+    depth_counts = np.bincount(depth_views, minlength=n)
+    depth_weight = (
+        MAX_VISUAL_WEIGHT_PER_IMAGE
+        / np.maximum(depth_counts, MAX_VISUAL_WEIGHT_PER_IMAGE)
+    )[depth_views]
     pose_cols = np.arange(6 * n).reshape(n, 1, 6)
     row = np.r_[row, np.broadcast_to(pose_rows, (n, 6, 6)).ravel()]
     col = np.r_[col, np.broadcast_to(pose_cols, (n, 6, 6)).ravel()]
+
+    if len(depth_index):
+        depth_rows = pose_end + np.arange(len(depth_index))
+        row = np.r_[row, np.repeat(depth_rows, 9)]
+        col = np.r_[col, columns[depth_index].ravel()]
 
     def evaluate(rot, center, points, jacobian=False):
         camera = (rot[view] @ (points[point] - center[view])[:, :, None])[:, :, 0]
@@ -68,6 +112,8 @@ def adjust(model, images, priors, rotation_sigma, pixel_sigma, iterations):
                 )
             ).ravel(),
         ]
+        if len(depth_index):
+            res = np.r_[res, (camera[depth_index, 2] - measured_depth) / depth_sigma_m]
         if not jacobian:
             return res
         projection = np.empty((len(view), 2, 3))
@@ -85,8 +131,12 @@ def adjust(model, images, priors, rotation_sigma, pixel_sigma, iterations):
             np.eye(3) - 0.5 * hat + coeff[:, None, None] * (hat @ hat)
         ) / rotation_sigma
         pose[:, 3:, 3:] = np.eye(3) / priors.position_sigma
+        derivative = np.r_[visual.ravel(), pose.ravel()]
+        if len(depth_index):
+            depth_jacobian = _depth_derivative(camera[depth_index], rot[depth_views, 2])
+            derivative = np.r_[derivative, depth_jacobian.ravel() / depth_sigma_m]
         jac = coo_matrix(
-            (np.r_[visual.ravel(), pose.ravel()], (row, col)),
+            (derivative, (row, col)),
             shape=(len(res), 6 * n + xyz.size),
         ).tocsr()
         return res, jac
@@ -94,10 +144,15 @@ def adjust(model, images, priors, rotation_sigma, pixel_sigma, iterations):
     def loss(residual):
         pixels = residual[: rows.size].reshape(-1, 2)
         pixel_scale = np.sqrt(1 + np.sum(pixels**2, axis=1))
-        pose = residual[rows.size :]
+        pose = residual[rows.size : pose_end]
+        depth_scale = np.hypot(1, residual[pose_end:])
         cost = (visual_weight @ (pixel_scale - 1)) + 0.5 * (pose @ pose)
-        return cost, pixel_scale
+        cost += depth_weight @ (depth_scale - 1)
+        return cost, pixel_scale, depth_scale
 
+    if transfers is not None:
+        held_before = transfers.held_score(rotations, centers)
+    initial_xyz = xyz
     damping = 1e-3
     accepted = False
     for _ in range(10 * iterations):
@@ -105,22 +160,41 @@ def adjust(model, images, priors, rotation_sigma, pixel_sigma, iterations):
         if result is None:
             return False
         residual, jac = result
-        cost, pixel_scale = loss(residual)
-        weight = np.r_[np.repeat(visual_weight / pixel_scale, 2), np.ones(6 * n)]
+        cost, pixel_scale, depth_scale = loss(residual)
+        weight = np.r_[
+            np.repeat(visual_weight / pixel_scale, 2),
+            np.ones(6 * n),
+            depth_weight / depth_scale,
+        ]
         normal = jac.T @ jac.multiply(weight[:, None])
-        system = (normal + diags(damping * normal.diagonal().clip(1e-8))).tocsr()
         rhs = -jac.T @ (weight * residual)
+        if transfers is not None:
+            extra_normal, extra_rhs = transfers.linearize(
+                rotations, centers, normal.shape[0]
+            )
+            normal += extra_normal
+            rhs += extra_rhs
+            cost += transfers.cost(rotations, centers)
+        system = (normal + diags(damping * normal.diagonal().clip(1e-8))).tocsr()
+        del normal, jac, result
         # Each landmark contributes a single independent 3x3 diagonal block.
         cut = 6 * n
-        cross = system[:cut, cut:]
         inverse = system[cut:, cut:].tobsr(blocksize=(3, 3))
         inverse.data[:] = np.linalg.inv(inverse.data)
-        reduced = cross @ inverse
-        poses_step = spsolve(
-            (system[:cut, :cut] - reduced @ cross.T).tocsc(),
-            rhs[:cut] - reduced @ rhs[cut:],
-        )
-        step = np.r_[poses_step, inverse @ (rhs[cut:] - cross.T @ poses_step)]
+        if refine_poses:
+            cross = system[:cut, cut:]
+            reduced = cross @ inverse
+            poses_step = spsolve(
+                (system[:cut, :cut] - reduced @ cross.T).tocsc(),
+                rhs[:cut] - reduced @ rhs[cut:],
+            )
+            points_step = inverse @ (rhs[cut:] - cross.T @ poses_step)
+            del reduced, cross
+        else:
+            poses_step = np.zeros(cut)
+            points_step = inverse @ rhs[cut:]
+        del inverse, system
+        step = np.r_[poses_step, points_step]
         if not np.isfinite(step).all():
             break
         dr, dc = np.split(step[: 6 * n].reshape(n, 6), 2, axis=1)
@@ -131,7 +205,10 @@ def adjust(model, images, priors, rotation_sigma, pixel_sigma, iterations):
         )
         candidate = evaluate(*trial)
         if candidate is not None:
-            gain = cost - loss(candidate)[0]
+            trial_cost = loss(candidate)[0]
+            if transfers is not None:
+                trial_cost += transfers.cost(*trial[:2])
+            gain = cost - trial_cost
             if gain > 0:
                 accepted = True
                 rotations, centers, xyz = trial
@@ -142,12 +219,32 @@ def adjust(model, images, priors, rotation_sigma, pixel_sigma, iterations):
         damping *= 10
         if damping > 1e8:
             break
+    if transfers is not None:
+        held_after = transfers.held_score(rotations, centers)
+        accepted = bool(accepted and held_after < held_before)
+        if depth_report is not None:
+            depth_report.update(
+                held_before=held_before, held_after=held_after, accepted=accepted
+            )
     if not accepted:
         return False
-    for im, r, c in zip(images, rotations, centers):
-        model.frames[im.frame_id].set_cam_from_world(
-            im.camera_id, pycolmap.Rigid3d(pycolmap.Rotation3d(r), -r @ c)
-        )
+    if not refine_poses:
+
+        def reprojection_error(points):
+            residual = evaluate(rotations, centers, points)[: rows.size]
+            return np.linalg.norm(residual.reshape(-1, 2), axis=1)
+
+        # Retain the RGB solution for a track if depth would invalidate its observations.
+        initial_error = reprojection_error(initial_xyz)
+        rejected = reprojection_error(xyz) > np.maximum(initial_error, 4.0) + 1e-8
+        xyz[point[rejected]] = initial_xyz[point[rejected]]
+        if np.array_equal(xyz, initial_xyz):
+            return False
+    else:
+        for im, r, c in zip(images, rotations, centers):
+            model.frames[im.frame_id].set_cam_from_world(
+                im.camera_id, pycolmap.Rigid3d(pycolmap.Rotation3d(r), -r @ c)
+            )
     for key, value in zip(ids, xyz):
         model.points3D[key].xyz = value
     return True

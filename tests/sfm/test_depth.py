@@ -1,0 +1,251 @@
+import json
+from itertools import combinations
+
+import numpy as np
+import pycolmap
+from PIL import Image
+
+from romav2.sfm.colmap import reconstruct
+from romav2.sfm.priors import Priors
+
+
+def test_joint_ba_uses_metric_depth_to_correct_biased_triangulation(tmp_path):
+    image_dir, depth_dir = tmp_path / "images", tmp_path / "depth"
+    image_dir.mkdir()
+    depth_dir.mkdir()
+    names = [f"{i}.png" for i in range(6)]
+    k = np.array([120.0, 120.0, 80.0, 60.0])
+    x, y = np.meshgrid(np.linspace(-0.8, 0.8, 11), np.linspace(-0.8, 0.8, 9))
+    landmarks = np.c_[x.ravel(), y.ravel(), np.full(x.size, 3.0)]
+    poses, pixels = {}, {}
+    for i, name in enumerate(names):
+        Image.new("RGB", (160, 120)).save(image_dir / name)
+        center = np.array([(i - 2.5) * 0.24, 0.1 * (i % 2), 0])
+        local = landmarks - center
+        pixels[name] = local[:, :2] / local[:, 2:] * k[:2] + k[2:]
+        poses[name] = np.eye(4)
+        poses[name][:3, 3] = center * (4 / 3)
+        if name != names[-1]:
+            np.save(depth_dir / f"{name}.npy", np.full((30, 40), 3.0, dtype=np.float32))
+
+    def matcher(a, b):
+        return pixels[a.name], pixels[b.name], np.ones(len(landmarks))
+
+    errors, camera_centers = [], []
+    for i, depth in enumerate((None, depth_dir)):
+        output = tmp_path / f"out-{i}"
+        summary = reconstruct(
+            image_dir,
+            output,
+            names,
+            list(combinations(names, 2)),
+            matcher,
+            priors=Priors(dict.fromkeys(names, k), poses, position_sigma=0.2),
+            use_intrinsics_prior=True,
+            fix_intrinsics=True,
+            init_from_poses=True,
+            joint_prior_ba=True,
+            depth_priors=depth,
+            prior_iterations=2,
+            num_threads=1,
+        )
+        assert summary["models"][0]["registered_images"] == len(names)
+        model = pycolmap.Reconstruction(str(output / "sparse/0"))
+        camera_centers.append(
+            np.stack([model.find_image_with_name(n).projection_center() for n in names])
+        )
+        held_out = model.find_image_with_name(names[-1])
+        xyz = np.stack(
+            [
+                model.point3D(p.point3D_id).xyz
+                for p in held_out.points2D
+                if p.has_point3D()
+            ]
+        )
+        errors.append(np.median(np.abs((held_out.cam_from_world() * xyz)[:, 2] - 3)))
+        if depth is not None:
+            report = json.loads((output / "sparse/0/prior_refinement.json").read_text())
+            assert report["depth_transfer"]["accepted"]
+            assert report["alignment_scale"] == 1.0
+            assert {"completed_tracks", "free_space_removed"} <= report.keys()
+    true_baseline = 5 * 0.24
+    baseline_error = [abs((c[-1, 0] - c[0, 0]) - true_baseline) for c in camera_centers]
+    assert baseline_error[1] < baseline_error[0]
+    assert errors[1] < errors[0]
+
+
+def test_depth_jacobian_matches_finite_differences():
+    from scipy.spatial.transform import Rotation
+
+    from romav2.sfm.metric_ba import _depth_derivative
+
+    point = np.array([0.2, -0.7, 2.6])
+    center = np.array([0.4, 0.1, -0.3])
+    rotation = Rotation.from_rotvec([0.11, 0.2, -0.08]).as_matrix()
+    camera = rotation @ (point - center)
+    expected = _depth_derivative(camera[None], rotation[None, 2])[0]
+
+    def depth(step):
+        dr, dc, dx = np.split(step, 3)
+        r = Rotation.from_rotvec(dr).as_matrix() @ rotation
+        return (r @ (point + dx - center - dc))[2]
+
+    h = 1e-6
+    numerical = [(depth(h * e) - depth(-h * e)) / (2 * h) for e in np.eye(9)]
+    np.testing.assert_allclose(numerical, expected, atol=1e-9)
+
+
+def test_depth_cleanup_removes_gross_conflicts_but_preserves_visual_tracks(tmp_path):
+    from romav2.sfm.depth import prune_depth_inconsistent_tracks
+
+    image_dir = tmp_path / "images"
+    image_dir.mkdir()
+    depth_dir = tmp_path / "depth"
+    depth_dir.mkdir()
+    names = ["0.png", "1.png", "2.png"]
+    k = np.array([120.0, 120.0, 80.0, 60.0])
+    rng = np.random.default_rng(8)
+    xyz = rng.uniform([-0.8, -0.8, 2.9], [0.8, 0.8, 3.1], (100, 3))
+    poses, xy = {}, {}
+    for index, name in enumerate(names):
+        Image.new("RGB", (160, 120)).save(image_dir / name)
+        center = np.array([0.40 * index, 0.08 * (index % 2), 0.0])
+        pose = np.eye(4)
+        pose[:3, 3] = center
+        poses[name] = pose
+        camera_points = xyz - center
+        xy[name] = camera_points[:, :2] / camera_points[:, 2:] * k[:2] + k[2:]
+        if index < 2:
+            np.save(depth_dir / f"{name}.npy", np.full((30, 40), 3.0, dtype=np.float32))
+
+    def match(a, b):
+        return xy[a.name], xy[b.name], np.ones(len(xyz))
+
+    output = tmp_path / "out"
+    reconstruct(
+        image_dir,
+        output,
+        names,
+        list(combinations(names, 2)),
+        match,
+        priors=Priors(dict.fromkeys(names, k), poses),
+        use_intrinsics_prior=True,
+        fix_intrinsics=True,
+        fix_poses=True,
+    )
+    model = pycolmap.Reconstruction(str(output / "sparse/0"))
+    point_id = next(
+        pid for pid, point in model.points3D.items() if point.track.length() == 3
+    )
+    model.point3D(point_id).xyz = [0.0, 0.0, 20.0]
+    total = model.num_points3D()
+    assert prune_depth_inconsistent_tracks(model, depth_dir, 0.05) == 1
+    assert model.num_points3D() == total - 1
+    assert model.num_reg_images() == 3
+
+    from romav2.sfm.depth import filter_free_space
+
+    front, behind = list(model.points3D)[:2]
+    model.point3D(front).xyz = [0.0, 0.0, 2.0]
+    model.point3D(behind).xyz = [0.0, 0.0, 4.0]
+    assert filter_free_space(model, depth_dir, 0.05) == 1
+    assert front not in model.points3D and behind in model.points3D
+    assert model.num_reg_images() == 3
+
+
+def test_depth_sampling_excludes_discontinuities_and_invalid_neighbors(tmp_path):
+    from romav2.sfm.depth import sample_stable_depth
+
+    image = np.full((20, 20), 2.0, dtype=np.float32)
+    image[:, 10:] = 3
+    image[5, 2] = np.nan
+    path = tmp_path / "depth.npy"
+    np.save(path, image)
+    pixels = np.array([[4.5, 15.5], [9.5, 10.5], [5.5, 5.5], [0.5, 10.5]])
+    np.testing.assert_allclose(
+        sample_stable_depth(path, pixels, (20, 20), 0.05),
+        [2.0, np.nan, np.nan, np.nan],
+    )
+
+
+def test_surface_completion_needs_two_depth_views_and_preserves_direct_samples(
+    tmp_path,
+):
+    from types import SimpleNamespace
+
+    from romav2.sfm.depth import complete_track_depths
+
+    cam = pycolmap.Camera(model="PINHOLE", width=64, height=48, params=[50, 50, 32, 24])
+    images = []
+    for i in range(3):
+        center = np.array([0.08 * i, 0, 0])
+        pose = pycolmap.Rigid3d(pycolmap.Rotation3d(), -center)
+        images.append(
+            SimpleNamespace(
+                name=str(i),
+                camera=cam,
+                cam_from_world=lambda p=pose: p,
+                projection_center=lambda c=center: c,
+            )
+        )
+    for i in (0, 1):
+        np.save(tmp_path / f"{i}.npy", np.full((48, 64), 2, dtype=np.float32))
+
+    def complete():
+        sampled = np.array([1.5, np.nan, np.nan, np.nan])
+        total = complete_track_depths(
+            tmp_path,
+            images,
+            np.array([0, 2, 2, 2]),
+            np.array([[20.0, 20.0], [18.0, 20.0], [32.0, 24.0], [35.0, 24.0]]),
+            np.array([1, 1, 2, 2]),
+            sampled,
+            0.05,
+        )
+        return total, sampled
+
+    total, values = complete()
+    assert total == 1 and values[0] == 1.5 and np.isnan(values[1])
+    np.testing.assert_allclose(values[2:][np.isfinite(values[2:])], [2.0])
+    (tmp_path / "0.npy").unlink()
+    assert complete()[0] == 0
+
+
+def test_metric_pair_factor_gradient_with_rotated_cameras():
+    from scipy.spatial.transform import Rotation
+
+    from romav2.sfm.depth_transfer import MetricTransfers
+
+    rng = np.random.default_rng(4)
+    rot = Rotation.random(3, random_state=rng).as_matrix()
+    centers = rng.normal(size=(3, 3))
+    factors = MetricTransfers(
+        np.array([0, 1]),
+        np.array([1, 2]),
+        rng.normal(size=(2, 3)),
+        rng.normal(size=(2, 3)),
+        np.ones(2, dtype=bool),
+        np.array([0.5, 0.8]),
+        0.07,
+    )
+    _, rhs = factors.linearize(rot, centers, 18)
+
+    def cost(step):
+        dr, dc = np.split(step.reshape(3, 6), 2, axis=1)
+        return factors.cost(Rotation.from_rotvec(dr).as_matrix() @ rot, centers + dc)
+
+    h = 1e-6
+    gradient = [(cost(h * e) - cost(-h * e)) / (2 * h) for e in np.eye(18)]
+    np.testing.assert_allclose(gradient, -rhs, atol=2e-8)
+
+
+def test_stability_checks_native_neighbors_in_low_resolution_depth(tmp_path):
+    from romav2.sfm.depth import sample_stable_depth
+
+    path = tmp_path / "depth.npy"
+    depth = np.full((8, 8), 2, np.float32)
+    depth[:, 5:] = 3
+    np.save(path, depth)
+    samples = sample_stable_depth(path, np.array([[36, 36], [20, 36]]), (64, 64), 0.05)
+    assert np.isnan(samples[0])
+    assert samples[1] == 2

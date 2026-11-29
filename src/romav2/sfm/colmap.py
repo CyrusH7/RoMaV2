@@ -297,6 +297,8 @@ def reconstruct(
     registration_iterations=5,
     single_camera=False,
     refine_initial_pose=False,
+    depth_priors=None,
+    depth_sigma_m=0.05,
 ):
     joint_prior_ba = joint_prior_ba or incremental_prior
     init_from_poses = init_from_poses or incremental_prior
@@ -325,6 +327,18 @@ def reconstruct(
     )
     images, output = Path(images).resolve(), Path(output).resolve()
     names = sorted(names)
+    if depth_priors is not None:
+        depth_priors = Path(depth_priors).resolve()
+        if not (options.joint_prior_ba and depth_priors.is_dir()):
+            raise ValueError(
+                "Depth priors require a depth directory and joint metric BA"
+            )
+        if not any((depth_priors / f"{name}.npy").is_file() for name in names):
+            raise ValueError(
+                "Depth directory has no depth maps for the selected images"
+            )
+        if not np.isfinite(depth_sigma_m) or depth_sigma_m <= 0:
+            raise ValueError("Depth sigma must be positive and finite")
     if pose_select_k is not None:
         if pairs is not None or priors is None:
             raise ValueError(
@@ -353,6 +367,8 @@ def reconstruct(
             {
                 **asdict(options),
                 "images": str(images),
+                "depth_prior_directory": str(depth_priors) if depth_priors else None,
+                "depth_sigma_m": depth_sigma_m if depth_priors else None,
                 "pose_select_k": pose_select_k,
                 "camera_params": None
                 if camera_params is None
@@ -529,6 +545,9 @@ def reconstruct(
                             priors,
                             iterations=prior_iterations,
                             preserve_metric_frame=incremental_prior,
+                            depth_priors=depth_priors,
+                            depth_sigma_m=depth_sigma_m,
+                            database_path=db_path,
                             joint_prior_ba=joint_prior_ba,
                             fix_intrinsics=fix_intrinsics,
                             num_threads=num_threads,
@@ -553,6 +572,10 @@ def reconstruct(
                                 options.refine_initial_pose, "sampson_lm_fixed_centers"
                             )
                     else:
+                        if depth_priors is not None:
+                            raise RuntimeError(
+                                "Depth-constrained BA requires three registered images"
+                            )
                         refinement = {
                             "status": "skipped_fewer_than_three_registered_images"
                         }

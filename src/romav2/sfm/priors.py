@@ -168,10 +168,21 @@ def refine_with_pose_priors(
     num_threads=4,
     joint_prior_ba=False,
     preserve_metric_frame=False,
+    depth_priors=None,
+    depth_sigma_m=0.05,
+    database_path=None,
 ):
     """Refine metric structure and poses with soft center and orientation priors."""
     if iterations < 1:
         raise ValueError("prior refinement iterations must be positive")
+    if depth_priors is not None:
+        if not joint_prior_ba or database_path is None:
+            raise ValueError(
+                "Metric depth refinement requires joint BA and verified matches"
+            )
+        if not np.isfinite(depth_sigma_m) or depth_sigma_m <= 0:
+            raise ValueError("Depth sigma must be positive and finite")
+        depth_priors = Path(depth_priors)
     frame_action, scale = (
         ("preserved", 1.0)
         if preserve_metric_frame
@@ -179,6 +190,8 @@ def refine_with_pose_priors(
     )
     rotation_sigma = np.deg2rad(priors.rotation_sigma_deg)
     images = [im for im in model.images.values() if im.has_pose]
+    if depth_priors is not None and (not images or not model.num_points3D()):
+        raise ValueError("Depth BA requires registered cameras and triangulated points")
     joint = False
     if joint_prior_ba and images and model.num_points3D():
         if not fix_intrinsics or any(
@@ -203,6 +216,40 @@ def refine_with_pose_priors(
             pixel_sigma,
             num_threads,
         )
+    depth_report = {}
+    if depth_priors is not None:
+        from .depth import filter_free_space, prune_depth_inconsistent_tracks
+        from .depth_transfer import build_transfers
+
+        factors, transfer_report = build_transfers(
+            images, database_path, depth_priors, depth_sigma_m
+        )
+        depth_report["depth_transfer"] = transfer_report
+        if factors is not None:
+            adjust(
+                model,
+                images,
+                priors,
+                rotation_sigma,
+                pixel_sigma,
+                iterations,
+                transfers=factors,
+                depth_report=transfer_report,
+            )
+        depth_report["depth_outlier_tracks_removed"] = prune_depth_inconsistent_tracks(
+            model, depth_priors, depth_sigma_m
+        )
+        depth_report["depth_structure_updated"] = adjust(
+            model,
+            images,
+            priors,
+            rotation_sigma,
+            pixel_sigma,
+            iterations,
+            depth_priors=depth_priors,
+            depth_sigma_m=depth_sigma_m,
+            depth_report=depth_report,
+        )
     # Pose updates can invalidate the parallax as well as the reprojection test.
     before_points = model.num_points3D()
     min_angle = pycolmap.IncrementalMapperOptions().filter_min_tri_angle
@@ -213,10 +260,15 @@ def refine_with_pose_priors(
         raise ValueError(
             "Pose-prior refinement left no valid points; check prior conventions and weights"
         )
+    if depth_priors is not None:
+        depth_report["free_space_removed"] = filter_free_space(
+            model, depth_priors, depth_sigma_m
+        )
     model.update_point_3d_errors()
     return {
         "prior_frame_action": frame_action,
         "solver": "joint_metric" if joint else "alternating",
+        **depth_report,
         "alignment_scale": scale,
         "iterations": iterations,
         "observations_rejected_after_refinement": rejected,
