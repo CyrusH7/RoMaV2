@@ -3,6 +3,7 @@ from itertools import combinations
 
 import numpy as np
 import pycolmap
+import pytest
 from PIL import Image
 
 from romav2.sfm.colmap import reconstruct
@@ -211,7 +212,8 @@ def test_surface_completion_needs_two_depth_views_and_preserves_direct_samples(
     assert complete()[0] == 0
 
 
-def test_metric_pair_factor_gradient_with_rotated_cameras():
+@pytest.mark.parametrize("redescending", [False, True])
+def test_metric_pair_factor_gradient_with_rotated_cameras(redescending):
     from scipy.spatial.transform import Rotation
 
     from romav2.sfm.depth_transfer import MetricTransfers
@@ -227,7 +229,12 @@ def test_metric_pair_factor_gradient_with_rotated_cameras():
         np.ones(2, dtype=bool),
         np.array([0.5, 0.8]),
         0.07,
+        redescending=redescending,
     )
+    if redescending:
+        factors.whitening = np.linalg.cholesky(
+            np.eye(3) + rot @ np.diag([2, 4, 6]) @ rot.transpose(0, 2, 1)
+        )[:2]
     _, rhs = factors.linearize(rot, centers, 18)
 
     def cost(step):
@@ -249,3 +256,125 @@ def test_stability_checks_native_neighbors_in_low_resolution_depth(tmp_path):
     samples = sample_stable_depth(path, np.array([[36, 36], [20, 36]]), (64, 64), 0.05)
     assert np.isnan(samples[0])
     assert samples[1] == 2
+
+
+def test_depth_calibration_recovers_scale_and_noise_of_biased_depth(tmp_path):
+    from romav2.sfm.depth import calibrate_depth
+
+    image_dir = tmp_path / "images"
+    image_dir.mkdir()
+    depth_dir = tmp_path / "depth"
+    depth_dir.mkdir()
+    names = ["0.png", "1.png", "2.png"]
+    k = np.array([120.0, 120.0, 80.0, 60.0])
+    rng = np.random.default_rng(3)
+    xyz = np.column_stack((rng.uniform(-0.8, 0.8, (150, 2)), np.full(150, 3.0)))
+    poses, xy = {}, {}
+    for index, name in enumerate(names):
+        Image.new("RGB", (160, 120)).save(image_dir / name)
+        center = np.array([0.40 * index, 0.08 * (index % 2), 0.0])
+        pose = np.eye(4)
+        pose[:3, 3] = center
+        poses[name] = pose
+        camera_points = xyz - center
+        xy[name] = camera_points[:, :2] / camera_points[:, 2:] * k[:2] + k[2:]
+        # The sensor reads 4 % long with 1 % noise; one corner is a depth edge.
+        depth = 3.0 * 1.04 * np.exp(rng.normal(0, 0.01, (30, 40)))
+        depth[:8, :8] = 9.0
+        np.save(depth_dir / f"{name}.npy", depth.astype(np.float32))
+
+    output = tmp_path / "out"
+    reconstruct(
+        image_dir,
+        output,
+        names,
+        list(combinations(names, 2)),
+        lambda a, b: (xy[a.name], xy[b.name], np.ones(len(xyz))),
+        priors=Priors(dict.fromkeys(names, k), poses),
+        use_intrinsics_prior=True,
+        fix_intrinsics=True,
+        fix_poses=True,
+    )
+    model = pycolmap.Reconstruction(str(output / "sparse/0"))
+    images = [model.image(i) for i in sorted(model.reg_image_ids())]
+    calibration = calibrate_depth(model, images, depth_dir)
+    assert calibration["observations"] >= 100
+    np.testing.assert_allclose(calibration["scale"], 1 / 1.04, rtol=2e-3)
+    assert 0.005 < calibration["relative_sigma"] < 0.02
+    assert calibrate_depth(model, images, tmp_path) is None
+
+
+def test_calibrated_transfers_scale_depth_and_weight_each_sample(tmp_path):
+    from types import SimpleNamespace
+
+    from romav2.sfm.depth_transfer import build_transfers
+
+    k = np.array([120.0, 120.0, 80.0, 60.0])
+    database = tmp_path / "database.db"
+    rng = np.random.default_rng(5)
+    xyz = np.column_stack(
+        (rng.uniform(-1.5, 1.5, (300, 2)) * [1, 0.6], np.full(300, 3.0))
+    )
+    centers = np.array([[0, 0, 0], [0.2, 0, 0], [0, 0.15, 0], [0.2, 0.15, 0.0]])
+    camera = pycolmap.Camera(
+        model="PINHOLE", width=160, height=120, params=k, camera_id=1
+    )
+    images = []
+    with pycolmap.Database.open(str(database)) as db:
+        db.write_camera(camera, use_camera_id=True)
+        for index, center in enumerate(centers):
+            name = f"{index}.png"
+            local = xyz - center
+            pixels = local[:, :2] / local[:, 2:] * k[:2] + k[2:]
+            db.write_image(
+                pycolmap.Image(name=name, camera_id=1, image_id=index + 1),
+                use_image_id=True,
+            )
+            db.write_keypoints(index + 1, pixels.astype(np.float32))
+            # The sensor reads 5 % long; the right quarter is a foreground edge.
+            depth = np.full((30, 40), 3.0 * 1.05, np.float32)
+            depth[:, 30:] = 3.3 * 1.05
+            np.save(tmp_path / f"{name}.npy", depth)
+            images.append(
+                SimpleNamespace(
+                    image_id=index + 1,
+                    name=name,
+                    camera=camera,
+                    cam_from_world=lambda c=center: pycolmap.Rigid3d(
+                        pycolmap.Rotation3d(), -c
+                    ),
+                    projection_center=lambda c=center: c,
+                )
+            )
+        matches = np.tile(np.arange(len(xyz), dtype=np.uint32)[:, None], 2)
+        for a in range(1, 5):
+            for b in range(a + 1, 5):
+                geometry = pycolmap.TwoViewGeometry()
+                geometry.config = pycolmap.TwoViewGeometryConfiguration.CALIBRATED
+                geometry.inlier_matches = matches
+                db.write_two_view_geometry(a, b, geometry)
+
+    calibration = {"scale": 1 / 1.05, "relative_sigma": 0.01}
+    fixed, _ = build_transfers(images, database, tmp_path, 0.05)
+    local, report = build_transfers(
+        images, database, tmp_path, 0.05, calibration=calibration
+    )
+    assert report["weighting"] == "calibrated_ray_covariance"
+    assert local.redescending and not fixed.redescending
+    # A gross residual loses influence under the calibrated loss only.
+    still = np.stack([np.eye(3)] * 4), np.array(centers, dtype=float)
+    moved = still[0], still[1] + [[0, 0, 0], [0, 0, 5.0], [0, 0, 0], [0, 0, 0]]
+    assert local.cost(*moved) - local.cost(*still) < (
+        fixed.cost(*moved) - fixed.cost(*still)
+    )
+    # Depth is brought into the map frame before it constrains the poses.
+    assert np.isin(np.round(fixed.x[:, 2], 3), [3.15, 3.465]).all()
+    assert np.isin(np.round(local.x[:, 2], 3), [3.0, 3.3]).all()
+    assert np.isfinite(local.whitening).all()
+    # Axial weight: 1 % of depth on flat footprints, the footprint range across edges.
+    axial = 1 / np.linalg.norm(np.linalg.inv(local.whitening)[:, 2], axis=1)
+    flat = axial.max()
+    np.testing.assert_allclose(flat, 1 / (0.03 * np.sqrt(2)), rtol=0.05)
+    assert axial.min() < 0.3 * flat
+    # The fixed-sigma factors drop edge footprints instead of down-weighting them.
+    assert len(local.x) > len(fixed.x)

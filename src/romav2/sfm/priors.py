@@ -170,6 +170,7 @@ def refine_with_pose_priors(
     preserve_metric_frame=False,
     depth_priors=None,
     depth_sigma_m=0.05,
+    depth_calibrated=False,
     database_path=None,
 ):
     """Refine metric structure and poses with soft center and orientation priors."""
@@ -218,11 +219,25 @@ def refine_with_pose_priors(
         )
     depth_report = {}
     if depth_priors is not None:
-        from .depth import filter_free_space, prune_depth_inconsistent_tracks
+        from .depth import (
+            calibrate_depth,
+            filter_free_space,
+            prune_depth_inconsistent_tracks,
+        )
         from .depth_transfer import build_transfers
 
+        calibration = None
+        if depth_calibrated:
+            # Measured on the RGB solution, before depth moves anything.
+            calibration = calibrate_depth(model, images, depth_priors)
+            depth_report["depth_calibration"] = calibration
         factors, transfer_report = build_transfers(
-            images, database_path, depth_priors, depth_sigma_m
+            images,
+            database_path,
+            depth_priors,
+            depth_sigma_m,
+            pixel_sigma=pixel_sigma,
+            calibration=calibration,
         )
         depth_report["depth_transfer"] = transfer_report
         if factors is not None:
@@ -249,6 +264,7 @@ def refine_with_pose_priors(
             depth_priors=depth_priors,
             depth_sigma_m=depth_sigma_m,
             depth_report=depth_report,
+            depth_calibration=calibration,
         )
     # Pose updates can invalidate the parallax as well as the reprojection test.
     before_points = model.num_points3D()

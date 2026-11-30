@@ -33,6 +33,7 @@ def adjust(
     depth_sigma_m=0.05,
     depth_report=None,
     transfers=None,
+    depth_calibration=None,
 ):
     import pycolmap
 
@@ -54,7 +55,18 @@ def adjust(
     if depth_priors is not None:
         from .depth import complete_track_depths, sample_depth_priors
 
-        samples = sample_depth_priors(depth_priors, images, model.cameras, view, pixels)
+        depth_samples = sample_depth_priors(
+            depth_priors,
+            images,
+            model.cameras,
+            view,
+            pixels,
+            spread=depth_calibration is not None,
+        )
+        if depth_calibration is None:
+            samples = depth_samples
+        else:
+            samples, spread = depth_samples
         completed = complete_track_depths(
             depth_priors, images, view, pixels, point, samples, depth_sigma_m
         )
@@ -64,6 +76,15 @@ def adjust(
         if not len(depth_index):
             raise ValueError("No registered observations have valid metric depth")
         measured_depth = samples[depth_index]
+        if depth_calibration is not None:
+            # Depth in the map frame, each sample with its own sigma. Footprints
+            # with missing neighbours keep the nominal sigma as their range.
+            measured_depth = measured_depth * depth_calibration["scale"]
+            footprint = np.nan_to_num(spread[depth_index], nan=2 * depth_sigma_m)
+            depth_sigma_m = np.hypot(
+                depth_calibration["relative_sigma"] * measured_depth,
+                depth_calibration["scale"] * footprint / 2,
+            )
     k = np.array([model.cameras[im.camera_id].params for im in images])[view]
     focal, principal = k[:, :2], k[:, 2:]
     rotations = np.array([im.cam_from_world().rotation.matrix() for im in images])
@@ -134,7 +155,8 @@ def adjust(
         derivative = np.r_[visual.ravel(), pose.ravel()]
         if len(depth_index):
             depth_jacobian = _depth_derivative(camera[depth_index], rot[depth_views, 2])
-            derivative = np.r_[derivative, depth_jacobian.ravel() / depth_sigma_m]
+            scaled = depth_jacobian / np.reshape(depth_sigma_m, (-1, 1))
+            derivative = np.r_[derivative, scaled.ravel()]
         jac = coo_matrix(
             (derivative, (row, col)),
             shape=(len(res), 6 * n + xyz.size),

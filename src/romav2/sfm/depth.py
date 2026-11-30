@@ -41,26 +41,77 @@ def _sample_depth(depth, pixels, image_size):
 
 
 def sample_stable_depth(path, pixels, image_size, sigma_m):
+    depth, spread = sample_depth_spread(path, pixels, image_size)
+    return np.where(spread <= 2 * sigma_m, depth, np.nan)
+
+
+def sample_depth_spread(path, pixels, image_size):
+    """Depth at each pixel and its range over the footprint used for stability."""
     depth = load_metric_depth(path, image_size)
     radius = np.maximum(3, np.asarray(image_size) / depth.shape[::-1])
     offsets = radius * np.array([[0, 0], [-1, 0], [1, 0], [0, -1], [0, 1]])
     samples = np.stack(
         [_sample_depth(depth, pixels + shift, image_size) for shift in offsets]
     )
-    return np.where(np.ptp(samples, axis=0) <= 2 * sigma_m, samples[0], np.nan)
+    return samples[0], np.ptp(samples, axis=0)
 
 
-def sample_depth_priors(directory, images, cameras, views, pixels):
+def sample_depth_priors(directory, images, cameras, views, pixels, spread=False):
     samples = np.full(len(pixels), np.nan)
+    if spread:
+        ranges = np.full(len(pixels), np.nan)
     for i, image in enumerate(images):
         path = Path(directory) / f"{image.name}.npy"
         if path.is_file():
             mask = views == i
-            camera = cameras[image.camera_id]
-            samples[mask] = sample_metric_depth(
-                path, pixels[mask], (camera.width, camera.height)
-            )
-    return samples
+            size = (cameras[image.camera_id].width, cameras[image.camera_id].height)
+            if spread:
+                samples[mask], ranges[mask] = sample_depth_spread(
+                    path, pixels[mask], size
+                )
+            else:
+                samples[mask] = sample_metric_depth(path, pixels[mask], size)
+    return (samples, ranges) if spread else samples
+
+
+def calibrate_depth(model, images, directory):
+    """Scale and relative noise of the depth maps in the frame of the RGB map.
+
+    Metric depth and metric pose priors come from different sensors and need not
+    share a scale. Landmarks seen by three or more views are compared with depth on
+    locally flat footprints: the median log ratio is the scale that maps depth into
+    the map frame, its robust spread the relative noise of one depth sample.
+    """
+    ratios = []
+    for image in images:
+        path = Path(directory) / f"{image.name}.npy"
+        if not path.is_file():
+            continue
+        observations = [
+            p
+            for p in image.points2D
+            if p.has_point3D() and model.point3D(p.point3D_id).track.length() >= 3
+        ]
+        if not observations:
+            continue
+        camera = image.camera
+        depth, spread = sample_depth_spread(
+            path, np.stack([p.xy for p in observations]), (camera.width, camera.height)
+        )
+        world = np.stack([model.point3D(p.point3D_id).xyz for p in observations])
+        z = (image.cam_from_world() * world)[:, 2]
+        flat = np.isfinite(depth) & (z > 0) & (spread <= 0.02 * depth)
+        ratios.append(np.log(z[flat] / depth[flat]))
+    ratios = np.concatenate(ratios) if ratios else np.empty(0)
+    if len(ratios) < 100:
+        return None
+    offset = np.median(ratios)
+    relative_sigma = 1.4826 * np.median(np.abs(ratios - offset))
+    return {
+        "scale": float(np.exp(offset)),
+        "relative_sigma": float(max(relative_sigma, np.finfo(np.float32).eps)),
+        "observations": len(ratios),
+    }
 
 
 def prune_depth_inconsistent_tracks(model, directory, sigma_m):

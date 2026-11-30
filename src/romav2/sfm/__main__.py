@@ -117,6 +117,12 @@ def main():
         "Enables depth match BA, track depth completion and free-space filtering "
         "with --incremental-prior or --joint-prior-ba.",
     )
+    parser.add_argument(
+        "--depth-calibrated",
+        action="store_true",
+        help="Scale depth into the map frame and weight every depth sample by its "
+        "measured relative noise and local depth range",
+    )
     parser.add_argument("--depth-sigma-m", type=float, default=0.05)
     parser.add_argument(
         "--single-camera",
@@ -208,6 +214,7 @@ def main():
         prior_iterations=args.prior_iterations,
         depth_priors=args.depth_priors,
         depth_sigma_m=args.depth_sigma_m,
+        depth_calibrated=args.depth_calibrated,
         joint_prior_ba=args.joint_prior_ba,
         camera_model=args.camera_model,
         single_camera=args.single_camera,

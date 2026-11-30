@@ -299,6 +299,7 @@ def reconstruct(
     refine_initial_pose=False,
     depth_priors=None,
     depth_sigma_m=0.05,
+    depth_calibrated=False,
 ):
     joint_prior_ba = joint_prior_ba or incremental_prior
     init_from_poses = init_from_poses or incremental_prior
@@ -327,6 +328,8 @@ def reconstruct(
     )
     images, output = Path(images).resolve(), Path(output).resolve()
     names = sorted(names)
+    if depth_calibrated and depth_priors is None:
+        raise ValueError("Depth calibration requires depth priors")
     if depth_priors is not None:
         depth_priors = Path(depth_priors).resolve()
         if not (options.joint_prior_ba and depth_priors.is_dir()):
@@ -368,6 +371,7 @@ def reconstruct(
                 **asdict(options),
                 "images": str(images),
                 "depth_prior_directory": str(depth_priors) if depth_priors else None,
+                "depth_calibrated": depth_calibrated,
                 "depth_sigma_m": depth_sigma_m if depth_priors else None,
                 "pose_select_k": pose_select_k,
                 "camera_params": None
@@ -547,6 +551,7 @@ def reconstruct(
                             preserve_metric_frame=incremental_prior,
                             depth_priors=depth_priors,
                             depth_sigma_m=depth_sigma_m,
+                            depth_calibrated=depth_calibrated,
                             database_path=db_path,
                             joint_prior_ba=joint_prior_ba,
                             fix_intrinsics=fix_intrinsics,
