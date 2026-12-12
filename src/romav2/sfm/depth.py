@@ -48,6 +48,10 @@ def sample_stable_depth(path, pixels, image_size, sigma_m):
 def sample_depth_spread(path, pixels, image_size):
     """Depth at each pixel and its range over the footprint used for stability."""
     depth = load_metric_depth(path, image_size)
+    return sample_array_depth_spread(depth, pixels, image_size)
+
+
+def sample_array_depth_spread(depth, pixels, image_size):
     radius = np.maximum(3, np.asarray(image_size) / depth.shape[::-1])
     offsets = radius * np.array([[0, 0], [-1, 0], [1, 0], [0, -1], [0, 1]])
     samples = np.stack(
@@ -74,7 +78,52 @@ def sample_depth_priors(directory, images, cameras, views, pixels, spread=False)
     return (samples, ranges) if spread else samples
 
 
-def calibrate_depth(model, images, directory):
+def estimate_depth_scales(groups, *, per_frame=False):
+    """Use only flat, multi-view RGB anchors. Keep the global noise floor."""
+    ratios = np.concatenate(list(groups.values())) if groups else np.empty(0)
+    if len(ratios) < 100:
+        return None
+    offset = np.median(ratios)
+    relative_sigma = 1.4826 * np.median(np.abs(ratios - offset))
+    result = {
+        "scale": float(np.exp(offset)),
+        "relative_sigma": float(max(relative_sigma, np.finfo(np.float32).eps)),
+        "observations": len(ratios),
+    }
+    if per_frame:
+        # Shrink noisy frame estimates toward the scene median. Count is a
+        # heuristic for support, since neighbouring observations correlate.
+        scales = {}
+        for name, values in groups.items():
+            n = len(values)
+            if n >= 30:
+                shift = np.clip(np.median(values) - offset, -0.03, 0.03)
+                scales[name] = float(np.exp(offset + shift * n / (n + 100)))
+        result["frame_scales"] = scales
+    return result
+
+
+def bound_lidar_scale(calibration):
+    """Allow small sensor bias without absorbing arbitrary visual scale drift."""
+    if calibration is None:
+        return None
+    result = calibration.copy()
+    result["scale"] = float(np.clip(result["scale"], 0.97, 1.03))
+    if "frame_scales" in result:
+        result["frame_scales"] = {
+            name: float(np.clip(scale, 0.97, 1.03))
+            for name, scale in result["frame_scales"].items()
+        }
+    return result
+
+
+def depth_scale(calibration, name):
+    if calibration is None:
+        return 1.0
+    return calibration.get("frame_scales", {}).get(name, calibration["scale"])
+
+
+def calibrate_depth(model, images, directory, *, per_frame=False):
     """Scale and relative noise of the depth maps in the frame of the RGB map.
 
     Metric depth and metric pose priors come from different sensors and need not
@@ -82,7 +131,7 @@ def calibrate_depth(model, images, directory):
     locally flat footprints: the median log ratio is the scale that maps depth into
     the map frame, its robust spread the relative noise of one depth sample.
     """
-    ratios = []
+    groups = {}
     for image in images:
         path = Path(directory) / f"{image.name}.npy"
         if not path.is_file():
@@ -101,20 +150,11 @@ def calibrate_depth(model, images, directory):
         world = np.stack([model.point3D(p.point3D_id).xyz for p in observations])
         z = (image.cam_from_world() * world)[:, 2]
         flat = np.isfinite(depth) & (z > 0) & (spread <= 0.02 * depth)
-        ratios.append(np.log(z[flat] / depth[flat]))
-    ratios = np.concatenate(ratios) if ratios else np.empty(0)
-    if len(ratios) < 100:
-        return None
-    offset = np.median(ratios)
-    relative_sigma = 1.4826 * np.median(np.abs(ratios - offset))
-    return {
-        "scale": float(np.exp(offset)),
-        "relative_sigma": float(max(relative_sigma, np.finfo(np.float32).eps)),
-        "observations": len(ratios),
-    }
+        groups[image.name] = np.log(z[flat] / depth[flat])
+    return estimate_depth_scales(groups, per_frame=per_frame)
 
 
-def prune_depth_inconsistent_tracks(model, directory, sigma_m):
+def prune_depth_inconsistent_tracks(model, directory, sigma_m, *, calibration=None):
     """Remove gross metric-depth conflicts while preserving camera connectivity."""
     measured, conflicts, severe = Counter(), Counter(), Counter()
     for image_id in model.reg_image_ids():
@@ -135,7 +175,7 @@ def prune_depth_inconsistent_tracks(model, directory, sigma_m):
         ids = [observations[i].point3D_id for i in valid]
         world = np.stack([model.point3D(i).xyz for i in ids])
         z = (image.cam_from_world() * world)[:, 2]
-        d = depths[valid]
+        d = depths[valid] * depth_scale(calibration, image.name)
         positive = z > 0
         ratio = np.maximum(z / d, d / np.maximum(z, 1e-8))
         gross = positive & (np.abs(z - d) > max(1.0, 5 * sigma_m))
@@ -176,7 +216,9 @@ def _remove_tracks(model, rejected):
     return len(rejected)
 
 
-def complete_track_depths(directory, images, views, pixels, point, samples, sigma_m):
+def complete_track_depths(
+    directory, images, views, pixels, point, samples, sigma_m, *, calibration=None
+):
     """Add at most one multi-view surface measurement to a depthless landmark."""
     directory = Path(directory)
     missing = ~np.isin(point, point[np.isfinite(samples)])
@@ -195,7 +237,7 @@ def complete_track_depths(directory, images, views, pixels, point, samples, sigm
         cam = cameras[i]
         depth = load_metric_depth(paths[i], (cam.width, cam.height))
         stride = max(1, int(np.ceil(max(depth.shape) / 640)))
-        z = depth[::stride, ::stride]
+        z = depth[::stride, ::stride] * depth_scale(calibration, images[i].name)
         y, x = np.nonzero(np.isfinite(z) & (z > 0))
         xy = (np.column_stack((x, y)) * stride + 0.5) * [
             cam.width / depth.shape[1],
@@ -253,7 +295,7 @@ def complete_track_depths(directory, images, views, pixels, point, samples, sigm
     return len(best)
 
 
-def filter_free_space(model, directory, sigma_m):
+def filter_free_space(model, directory, sigma_m, *, calibration=None):
     """Reject points repeatedly seen in measured free space by distinct viewpoints."""
     ids = list(model.points3D)
     if not ids:
@@ -269,6 +311,8 @@ def filter_free_space(model, directory, sigma_m):
             continue
         cam = im.camera
         depth = load_metric_depth(path, (cam.width, cam.height))
+        if calibration is not None:
+            depth = depth * depth_scale(calibration, im.name)
         valid = np.isfinite(depth) & (depth > 0)
         # Require clear space across the footprint, even next to holes or foreground edges.
         near = minimum_filter(

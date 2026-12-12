@@ -25,20 +25,46 @@ class PipelineOptions:
     init_from_poses: bool = False
     incremental_prior: bool = False
     registration_iterations: int = 5
+    pair_verifier: str = "auto"
+    recover_stalled: bool = True
     single_camera: bool = False
     refine_initial_pose: bool | str = False
+
+    early_depth_priors: str | None = None
+    early_depth_detail: str | None = None
+    early_depth_mode: str = "all"
+    early_depth_guard: bool = False
 
     @property
     def triangulate_from_priors(self):
         return self.fix_poses or self.init_from_poses
 
     def __post_init__(self):
+        if self.early_depth_detail and (
+            not self.early_depth_priors
+            or self.early_depth_mode not in ("weak", "all", "rescue")
+        ):
+            raise ValueError(
+                "Early detail requires metric depth and weak triangulation"
+            )
+        if (
+            self.early_depth_guard or self.early_depth_mode != "all"
+        ) and not self.early_depth_priors:
+            raise ValueError("Early depth settings require --early-depth-priors")
+        if self.early_depth_priors and not self.incremental_prior:
+            raise ValueError("Early depth requires incremental prior registration")
+        if self.early_depth_mode not in ("seed", "weak", "pnp", "all", "rescue", "coverage"):
+            raise ValueError("Unknown early depth mode")
         if self.incremental_prior and not self.init_from_poses:
             raise ValueError(
                 "Incremental prior registration requires initialization from poses"
             )
-        if self.registration_iterations < 1:
-            raise ValueError("Registration iterations must be positive")
+        if self.registration_iterations < 0:
+            raise ValueError("Registration iterations must be non-negative")
+        if self.pair_verifier not in ("auto", "ransac", "prior_mean", "bounded"):
+            raise ValueError("Unknown pair verifier")
+        if self.pair_verifier in ("prior_mean", "bounded") and not self.triangulate_from_priors:
+            raise ValueError("Prior pair verifiers require pose initialization")
         if self.joint_prior_ba and (
             not self.use_pose_prior or not self.fix_intrinsics or self.fix_poses
         ):

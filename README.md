@@ -170,6 +170,40 @@ K the rotation pool is 3K. The matcher processes the union of the directed
 selections once per unordered pair and writes it to `OUTPUT/pairs.txt`.
 Using priors only for pair selection leaves the mapper in its image-only mode.
 
+### PriMo with raw LiDAR and late PromptDA refinement
+
+For undistorted RGB images with metric camera priors and per-image intrinsics, run
+
+```bash
+python -m romav2.sfm --images images --output result \
+    --priors priors.json --intrinsics-prior --fix-intrinsics --incremental-prior \
+    --depth-priors raw --promptda-priors promptda
+```
+
+Both directories contain RGB-aligned floating-point optical-axis depths in
+metres. For `images/000014.png`, supply `raw/000014.png.npy` and
+`promptda/000014.png.npy`. Resolution may differ with the same field of view
+and aspect ratio. Keep the raw and predicted maps in separate directories.
+
+- RGB registration runs first. On an incomplete or failed map, retry the seed
+  with raw LiDAR. Only a larger connected map can replace the RGB result.
+  `depth_seed_selection.json` records this decision before stalled-view recovery.
+- Raw LiDAR supplies the metric reference for depth fusion, point refinement and
+  visibility filtering. The combined mode limits the depth-to-map scale correction
+  to ±3%. The external pose priors still define the map coordinate system.
+- PromptDA supplies local detail for late pose refinement. Missing or rejected
+  predictions fall back to raw samples. Verified pairs supply the depth residuals,
+  and the pose update must improve the held-out pair score. The score and sample
+  counts are in `sparse/0/prior_refinement.json`.
+
+The combined mode leaves early weak-ray insertion and depth-assisted registration
+of subsequent cameras disabled. To run the raw control with the same seed policy,
+replace `--promptda-priors promptda` with
+`--early-depth-priors raw --early-depth-mode coverage --depth-calibrated`.
+The legacy `--depth-detail-priors` option only refines structure at fixed poses.
+Explicit `--early-depth-priors` alone defaults to `coverage` for raw maps.
+Use `--early-depth-mode all` to replay the earlier experimental configuration.
+
 To prepare the Office 100-frame pair list on CPU using noise-free RGB poses:
 
 ```bash

@@ -16,7 +16,7 @@ import pycolmap
 from PIL import Image
 
 from .calibration import calibration_from_dict, validate_pinhole
-from .database import create_database, verify_database
+from .database import create_database, reuse_verified_database, verify_database
 from .io import RunRecord, write_json
 from .matching import FeatureStore
 from .options import PipelineOptions
@@ -176,6 +176,14 @@ def _triangulate_known_poses(db_path, images, sparse, priors, options):
     return {0: model}
 
 
+def _backup_database(source_path, destination_path):
+    with (
+        closing(connect(source_path)) as source,
+        closing(connect(destination_path)) as destination,
+    ):
+        source.backup(destination)
+
+
 def _validate_refined_map(
     db_path, images, sparse, priors, candidate, options, verify, report
 ):
@@ -184,11 +192,7 @@ def _validate_refined_map(
         baseline_db = baseline / "database.db"
         baseline_sparse = baseline / "sparse"
         baseline_sparse.mkdir()
-        with (
-            closing(connect(db_path)) as source,
-            closing(connect(baseline_db)) as destination,
-        ):
-            source.backup(destination)
+        _backup_database(db_path, baseline_db)
         baseline_stats = verify(priors, baseline_db)
 
         baseline_models = None
@@ -226,11 +230,7 @@ def _validate_refined_map(
         if refined_size >= baseline_size:
             return refined_models, refined_stats
 
-        with (
-            closing(connect(baseline_db)) as source,
-            closing(connect(db_path)) as destination,
-        ):
-            source.backup(destination)
+        _backup_database(baseline_db, db_path)
         copyfile(
             baseline / "prior_triangulation.json",
             sparse.parent / "prior_triangulation.json",
@@ -240,6 +240,103 @@ def _validate_refined_map(
         baseline_models[0].write(str(model_path))
         report.update(status="kept_input_poses", reason="refined_map_lost_connectivity")
         return baseline_models, baseline_stats
+
+
+def _incremental_with_pose_validation(
+    db_path, images, sparse, names, priors, candidate, options, verify, stats, report
+):
+    from .incremental import (
+        InsufficientRegistrationGeometry,
+        incremental_from_priors,
+        register_with_seed_retry,
+    )
+
+    if options.early_depth_mode == "coverage":
+        # Exhaust both RGB pose candidates before retrying on the chosen graph.
+        def register_rgb(rgb_options):
+            return _incremental_with_pose_validation(
+                db_path,
+                images,
+                sparse,
+                names,
+                priors,
+                candidate,
+                rgb_options,
+                verify,
+                stats,
+                report,
+            )
+
+        return register_with_seed_retry(
+            register_rgb,
+            db_path,
+            images,
+            sparse,
+            names,
+            candidate,
+            priors,
+            options,
+            stats,
+        )
+
+    preferred = ((report or {}).get("selected") or {}).get("pair")
+    try:
+        models = incremental_from_priors(
+            db_path, images, sparse, candidate, priors, options, preferred
+        )
+    except InsufficientRegistrationGeometry:
+        if candidate is priors:
+            raise
+        models = None
+    if candidate is priors:
+        return models, stats, candidate
+
+    refined_size = max(track_component_sizes(models[0]), default=0) if models else 0
+    coverage = report["initial_map_largest_component"] = {"refined_poses": refined_size}
+    if refined_size == len(names):
+        return models, stats, candidate
+
+    # A global epipolar score can improve while specific views lose the tracks
+    # they need for registration. Retry with the same matches and input poses.
+    with TemporaryDirectory(dir=sparse.parent) as directory:
+        baseline = Path(directory)
+        baseline_db = baseline / "database.db"
+        baseline_sparse = baseline / "sparse"
+        baseline_sparse.mkdir()
+        _backup_database(db_path, baseline_db)
+        with pycolmap.Database.open(str(baseline_db)) as db:
+            db.clear_two_view_geometries()
+        baseline_stats = verify(priors, baseline_db)
+        try:
+            baseline_models = incremental_from_priors(
+                baseline_db, images, baseline_sparse, priors, priors, options
+            )
+        except InsufficientRegistrationGeometry:
+            coverage["input_poses"] = 0
+            if models is None:
+                raise InsufficientRegistrationGeometry(
+                    "Neither initialization supported a validated third view; "
+                    f"see {sparse.parent / 'incremental_registration.json'}"
+                ) from None
+            return models, stats, candidate
+        baseline_size = max(track_component_sizes(baseline_models[0]), default=0)
+        coverage["input_poses"] = baseline_size
+        if baseline_size <= refined_size:
+            return models, stats, candidate
+
+        _backup_database(baseline_db, db_path)
+        copyfile(
+            baseline / "incremental_registration.json",
+            sparse.parent / "incremental_registration.json",
+        )
+        (sparse / "0").mkdir(exist_ok=True)
+        report.update(status="kept_input_poses", reason="refined_map_lost_coverage")
+        LOG.info(
+            "Selected input poses for incremental mapping (%d vs %d validated views)",
+            baseline_size,
+            refined_size,
+        )
+        return baseline_models, baseline_stats, priors
 
 
 def _snapshot_priors(priors, names, options):
@@ -295,12 +392,40 @@ def reconstruct(
     pose_select_k=None,
     incremental_prior=False,
     registration_iterations=5,
+    pair_verifier="auto",
+    recover_stalled=True,
+    shared_verification=None,
     single_camera=False,
     refine_initial_pose=False,
     depth_priors=None,
     depth_sigma_m=0.05,
+    depth_ray_weighted=False,
     depth_calibrated=False,
+    depth_frame_scale=None,
+    depth_detail_priors=None,
+    promptda_priors=None,
+    early_depth_priors=None,
+    early_depth_detail=None,
+    early_depth_mode=None,
+    early_depth_guard=False,
 ):
+    if promptda_priors is not None:
+        if not incremental_prior or depth_priors is None:
+            raise ValueError("PromptDA requires incremental registration and raw LiDAR")
+        promptda_priors = Path(promptda_priors).resolve()
+        raw = Path(depth_priors).resolve()
+        if (
+            early_depth_mode not in (None, "coverage")
+            or (early_depth_priors is not None and Path(early_depth_priors).resolve() != raw)
+            or early_depth_detail is not None
+            or early_depth_guard
+            or depth_detail_priors is not None
+        ):
+            raise ValueError("Late PromptDA uses raw seed retry without other depth experiments")
+        early_depth_priors = raw
+        depth_calibrated = depth_ray_weighted = True
+    if early_depth_mode is None:
+        early_depth_mode = "coverage" if early_depth_priors and not early_depth_detail else "all"
     joint_prior_ba = joint_prior_ba or incremental_prior
     init_from_poses = init_from_poses or incremental_prior
     use_pose_prior = use_pose_prior or fix_poses or init_from_poses
@@ -308,7 +433,17 @@ def reconstruct(
         fix_poses=fix_poses,
         init_from_poses=init_from_poses,
         incremental_prior=incremental_prior,
+        early_depth_priors=str(Path(early_depth_priors).resolve())
+        if early_depth_priors is not None
+        else None,
+        early_depth_detail=str(Path(early_depth_detail).resolve())
+        if early_depth_detail is not None
+        else None,
+        early_depth_mode=early_depth_mode,
+        early_depth_guard=early_depth_guard,
         registration_iterations=registration_iterations,
+        pair_verifier=pair_verifier,
+        recover_stalled=recover_stalled,
         single_camera=single_camera,
         refine_initial_pose=refine_initial_pose,
         cell_size=cell_size,
@@ -328,8 +463,33 @@ def reconstruct(
     )
     images, output = Path(images).resolve(), Path(output).resolve()
     names = sorted(names)
-    if depth_calibrated and depth_priors is None:
-        raise ValueError("Depth calibration requires depth priors")
+    if options.early_depth_detail and (
+        options.early_depth_detail == options.early_depth_priors
+        or not any(
+            (Path(options.early_depth_detail) / f"{n}.npy").is_file()
+            and (Path(options.early_depth_priors) / f"{n}.npy").is_file()
+            for n in names
+        )
+    ):
+        raise ValueError("Expected separate overlapping early depth maps")
+    if options.early_depth_priors and not any(
+        (Path(options.early_depth_priors) / f"{n}.npy").is_file() for n in names
+    ):
+        raise ValueError("No early depth maps for the selected images")
+    if shared_verification is not None:
+        shared_verification = Path(shared_verification).resolve()
+        if pair_verifier != "ransac" or not shared_verification.is_file():
+            raise ValueError("Shared verification requires RANSAC and an existing verified database")
+    if depth_detail_priors is not None:
+        depth_detail_priors = Path(depth_detail_priors).resolve()
+        depth_frame_scale = depth_frame_scale or "structure"
+        if not depth_detail_priors.is_dir():
+            raise ValueError("Expected a PromptDA depth directory")
+    if depth_frame_scale not in (None, "structure", "all"):
+        raise ValueError("Unknown per-frame depth scale mode")
+    depth_calibrated = depth_calibrated or depth_frame_scale is not None
+    if (depth_ray_weighted or depth_calibrated) and depth_priors is None:
+        raise ValueError("Depth weighting options require depth priors")
     if depth_priors is not None:
         depth_priors = Path(depth_priors).resolve()
         if not (options.joint_prior_ba and depth_priors.is_dir()):
@@ -340,6 +500,14 @@ def reconstruct(
             raise ValueError(
                 "Depth directory has no depth maps for the selected images"
             )
+        for prediction in (depth_detail_priors, promptda_priors):
+            if prediction is None:
+                continue
+            if prediction == depth_priors or not any(
+                (prediction / f"{n}.npy").is_file()
+                and (depth_priors / f"{n}.npy").is_file() for n in names
+            ):
+                raise ValueError("Expected separate LiDAR and PromptDA maps with shared frames")
         if not np.isfinite(depth_sigma_m) or depth_sigma_m <= 0:
             raise ValueError("Depth sigma must be positive and finite")
     if pose_select_k is not None:
@@ -370,8 +538,15 @@ def reconstruct(
             {
                 **asdict(options),
                 "images": str(images),
+                "shared_verification": str(shared_verification) if shared_verification else None,
                 "depth_prior_directory": str(depth_priors) if depth_priors else None,
+                "promptda_directory": str(promptda_priors) if promptda_priors else None,
+                "depth_ray_weighted": depth_ray_weighted,
                 "depth_calibrated": depth_calibrated,
+                "depth_frame_scale": depth_frame_scale,
+                "depth_detail_directory": (
+                    str(depth_detail_priors) if depth_detail_priors else None
+                ),
                 "depth_sigma_m": depth_sigma_m if depth_priors else None,
                 "pose_select_k": pose_select_k,
                 "camera_params": None
@@ -449,6 +624,8 @@ def reconstruct(
                 write_json(output / "initial_pose_refinement.json", refinement)
 
         def verify(geometry_priors, database_path=db_path, match_store=store):
+            if shared_verification is not None:
+                return reuse_verified_database(database_path, shared_verification, pairs, ids)
             return verify_database(
                 database_path,
                 pairs_path,
@@ -482,6 +659,37 @@ def reconstruct(
                 initial_priors = priors
             write_json(output / "initial_pose_refinement.json", refinement)
 
+        if incremental_prior:
+            with run.stage("incremental_prior_registration"):
+                models, (verified, pair_counts, conflicts), initial_priors = (
+                    _incremental_with_pose_validation(
+                        db_path,
+                        images,
+                        sparse,
+                        names,
+                        priors,
+                        initial_priors,
+                        options,
+                        verify,
+                        (verified, pair_counts, conflicts),
+                        refinement if options.refine_initial_pose else None,
+                    )
+                )
+                if options.recover_stalled and models[0].num_reg_images() < len(names):
+                    from .incremental import recover_stalled_views
+
+                    models[0] = recover_stalled_views(
+                        models[0],
+                        db_path,
+                        images,
+                        output / "incremental_registration.json",
+                        initial_priors,
+                        priors,
+                        options,
+                    )
+                if options.refine_initial_pose:
+                    write_json(output / "initial_pose_refinement.json", refinement)
+
         with run.stage("pair_summary"):
             write_json(
                 output / "pair_statistics.json",
@@ -496,19 +704,7 @@ def reconstruct(
                 },
             )
         del verify, store
-        if incremental_prior:
-            from .incremental import incremental_from_priors
-
-            preferred = (
-                (refinement.get("selected") or {}).get("pair")
-                if options.refine_initial_pose
-                else None
-            )
-            with run.stage("incremental_prior_registration"):
-                models = incremental_from_priors(
-                    db_path, images, sparse, initial_priors, priors, options, preferred
-                )
-        elif models is None and options.triangulate_from_priors:
+        if models is None and options.triangulate_from_priors:
             with run.stage(
                 "prior_pose_triangulation"
                 if init_from_poses
@@ -536,7 +732,7 @@ def reconstruct(
         with run.stage("model_finalization"):
             for model_id, model in sorted(models.items()):
                 if use_pose_prior:
-                    from .priors import refine_with_pose_priors
+                    from .priors import refine_connected_map
 
                     if fix_poses:
                         refinement = {
@@ -544,19 +740,35 @@ def reconstruct(
                             "alignment_scale": 1.0,
                         }
                     elif model.num_reg_images() >= 3:
-                        refinement = refine_with_pose_priors(
+                        model, refinement = refine_connected_map(
                             model,
                             priors,
                             iterations=prior_iterations,
+                            guard_connectivity=bool(options.early_depth_priors),
+                            transfer_directory=options.early_depth_priors
+                            if early_depth_guard
+                            else None,
+                            transfer_limit=options.geometric_max_error,
                             preserve_metric_frame=incremental_prior,
+                            early_depth_detail=options.early_depth_detail,
+                            early_depth_priors=options.early_depth_priors
+                            if early_depth_mode in ("weak", "all", "rescue")
+                            else None,
                             depth_priors=depth_priors,
                             depth_sigma_m=depth_sigma_m,
+                            depth_ray_weighted=depth_ray_weighted,
                             depth_calibrated=depth_calibrated,
+                            depth_frame_scale=depth_frame_scale,
+                            depth_detail_priors=depth_detail_priors,
+                            promptda_priors=promptda_priors,
                             database_path=db_path,
                             joint_prior_ba=joint_prior_ba,
                             fix_intrinsics=fix_intrinsics,
                             num_threads=num_threads,
                         )
+                        models[model_id] = model
+                        if refinement.get("weak_points_restored"):
+                            model.extract_colors_for_all_images(str(images))
                         if incremental_prior:
                             components = track_component_sizes(model)
                             refinement["registered_component_sizes"] = components
@@ -564,7 +776,7 @@ def reconstruct(
                                 raise RuntimeError(
                                     f"Final BA disconnected the incremental map: {components}"
                                 )
-                        refinement["status"] = "refined_in_prior_frame"
+                        refinement.setdefault("status", "refined_in_prior_frame")
                         refinement["initialization"] = (
                             "input_poses" if init_from_poses else "incremental_mapper"
                         )

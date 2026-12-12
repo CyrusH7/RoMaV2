@@ -213,7 +213,8 @@ def test_surface_completion_needs_two_depth_views_and_preserves_direct_samples(
 
 
 @pytest.mark.parametrize("redescending", [False, True])
-def test_metric_pair_factor_gradient_with_rotated_cameras(redescending):
+@pytest.mark.parametrize("ray_weighted", [False, True])
+def test_metric_pair_factor_gradient_with_rotated_cameras(ray_weighted, redescending):
     from scipy.spatial.transform import Rotation
 
     from romav2.sfm.depth_transfer import MetricTransfers
@@ -231,7 +232,7 @@ def test_metric_pair_factor_gradient_with_rotated_cameras(redescending):
         0.07,
         redescending=redescending,
     )
-    if redescending:
+    if ray_weighted:
         factors.whitening = np.linalg.cholesky(
             np.eye(3) + rot @ np.diag([2, 4, 6]) @ rot.transpose(0, 2, 1)
         )[:2]
@@ -258,7 +259,10 @@ def test_stability_checks_native_neighbors_in_low_resolution_depth(tmp_path):
     assert samples[1] == 2
 
 
-def test_depth_calibration_recovers_scale_and_noise_of_biased_depth(tmp_path):
+@pytest.mark.parametrize("mode", [None, "structure", "all"])
+def test_depth_calibration_recovers_scale_and_noise_of_biased_depth(
+    tmp_path, monkeypatch, mode
+):
     from romav2.sfm.depth import calibrate_depth
 
     image_dir = tmp_path / "images"
@@ -302,6 +306,60 @@ def test_depth_calibration_recovers_scale_and_noise_of_biased_depth(tmp_path):
     np.testing.assert_allclose(calibration["scale"], 1 / 1.04, rtol=2e-3)
     assert 0.005 < calibration["relative_sigma"] < 0.02
     assert calibrate_depth(model, images, tmp_path) is None
+    from romav2.sfm.priors import refine_with_pose_priors
+
+    from romav2.sfm import depth_transfer
+
+    original = depth_transfer.build_transfers
+    calls = []
+
+    def capture(*args, **kwargs):
+        calls.append(kwargs["calibration"])
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(depth_transfer, "build_transfers", capture)
+
+    # The same scale must be applied before projecting missing tracks and
+    # when comparing the refined geometry with free space.
+    from romav2.sfm import depth as depth_module
+
+    checked = {}
+
+    def intercept(name):
+        implementation = getattr(depth_module, name)
+
+        def record(*args, **kwargs):
+            checked[name] = kwargs["calibration"]
+            return implementation(*args, **kwargs)
+
+        monkeypatch.setattr(depth_module, name, record)
+
+    for name in (
+        "complete_track_depths",
+        "prune_depth_inconsistent_tracks",
+        "filter_free_space",
+    ):
+        intercept(name)
+    report = refine_with_pose_priors(
+        model,
+        Priors(dict.fromkeys(names, k), poses),
+        joint_prior_ba=True,
+        fix_intrinsics=True,
+        preserve_metric_frame=True,
+        depth_priors=depth_dir,
+        depth_calibrated=True,
+        depth_frame_scale=mode,
+        replay_rgb=True,
+        database_path=output / "database.db",
+    )
+    assert report.get("depth_frame_scale") == mode
+    assert len(checked) == 3
+    assert all(cal == report["depth_calibration"] for cal in checked.values())
+    assert len(calls) == 1
+    assert ("frame_scales" in calls[0]) == (mode == "all")
+    if mode is not None:
+        assert set(report["depth_calibration"]["frame_scales"]) == set(names)
+    assert report["depth_structure_updated"]
 
 
 def test_calibrated_transfers_scale_depth_and_weight_each_sample(tmp_path):
@@ -312,9 +370,7 @@ def test_calibrated_transfers_scale_depth_and_weight_each_sample(tmp_path):
     k = np.array([120.0, 120.0, 80.0, 60.0])
     database = tmp_path / "database.db"
     rng = np.random.default_rng(5)
-    xyz = np.column_stack(
-        (rng.uniform(-1.5, 1.5, (300, 2)) * [1, 0.6], np.full(300, 3.0))
-    )
+    xyz = np.column_stack((rng.uniform(-1.5, 1.5, (300, 2)) * [1, 0.6], np.full(300, 3.0)))
     centers = np.array([[0, 0, 0], [0.2, 0, 0], [0, 0.15, 0], [0.2, 0.15, 0.0]])
     camera = pycolmap.Camera(
         model="PINHOLE", width=160, height=120, params=k, camera_id=1
@@ -355,7 +411,7 @@ def test_calibrated_transfers_scale_depth_and_weight_each_sample(tmp_path):
                 db.write_two_view_geometry(a, b, geometry)
 
     calibration = {"scale": 1 / 1.05, "relative_sigma": 0.01}
-    fixed, _ = build_transfers(images, database, tmp_path, 0.05)
+    fixed, _ = build_transfers(images, database, tmp_path, 0.05, ray_weighted=True)
     local, report = build_transfers(
         images, database, tmp_path, 0.05, calibration=calibration
     )
@@ -364,7 +420,7 @@ def test_calibrated_transfers_scale_depth_and_weight_each_sample(tmp_path):
     # A gross residual loses influence under the calibrated loss only.
     still = np.stack([np.eye(3)] * 4), np.array(centers, dtype=float)
     moved = still[0], still[1] + [[0, 0, 0], [0, 0, 5.0], [0, 0, 0], [0, 0, 0]]
-    assert local.cost(*moved) - local.cost(*still) < (
+    assert local.cost(*moved) - local.cost(*still) < 0.1 * (
         fixed.cost(*moved) - fixed.cost(*still)
     )
     # Depth is brought into the map frame before it constrains the poses.
@@ -378,3 +434,42 @@ def test_calibrated_transfers_scale_depth_and_weight_each_sample(tmp_path):
     assert axial.min() < 0.3 * flat
     # The fixed-sigma factors drop edge footprints instead of down-weighting them.
     assert len(local.x) > len(fixed.x)
+    # Only the first view uses a custom scale. All others use the global one.
+    calibration["frame_scales"] = {"0.png": 1.01 / 1.05}
+    scaled, _ = build_transfers(
+        images, database, tmp_path, 0.05, calibration=calibration, sampling_seed=7
+    )
+    assert np.any(scaled.src == 0)
+    assert np.isin(np.round(scaled.x[scaled.src == 0, 2], 3), [3.03, 3.333]).all()
+    assert np.isin(np.round(scaled.y[:, 2], 3), [3.0, 3.3]).all()
+
+
+def test_frame_scale_caps_shrinks_and_falls_back():
+    from romav2.sfm.depth import depth_scale, estimate_depth_scales
+
+    assert estimate_depth_scales({"zero": np.zeros(99)}, per_frame=True) is None
+    groups = {
+        "anchor": np.zeros(500),
+        "biased": np.full(100, 0.02),
+        "outlier": np.full(100, -1.0),
+        "sparse": np.full(29, 1.0),
+    }
+    global_cal = estimate_depth_scales(groups)
+    cal = estimate_depth_scales(groups, per_frame=True)
+    assert "frame_scales" not in global_cal
+    assert cal["relative_sigma"] == global_cal["relative_sigma"]
+    assert depth_scale(cal, "missing") == depth_scale(cal, "sparse") == 1
+    assert depth_scale(global_cal, "biased") == 1
+    np.testing.assert_allclose(depth_scale(cal, "biased"), np.exp(0.01))
+    np.testing.assert_allclose(depth_scale(cal, "outlier"), np.exp(-0.015))
+
+
+def test_lidar_metric_anchor_limits_global_and_frame_drift():
+    from romav2.sfm.depth import bound_lidar_scale
+
+    original = dict(scale=1.5, frame_scales={"near": 0.6, "far": 1.01}, relative_sigma=0.02)
+    bounded = bound_lidar_scale(original)
+    assert bounded["scale"] == 1.03
+    assert bounded["frame_scales"] == {"near": 0.97, "far": 1.01}
+    assert bounded["relative_sigma"] == original["relative_sigma"]
+    assert original["scale"] == 1.5 and original["frame_scales"]["near"] == 0.6

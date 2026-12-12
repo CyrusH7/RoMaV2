@@ -107,7 +107,33 @@ def main():
         "--registration-iterations",
         type=int,
         default=5,
-        help="Pose-only BA evaluation budget per candidate (excluding the initial evaluation)",
+        help="Pose-only BA evaluations per candidate; use 0 to validate unrefined candidates",
+    )
+    parser.add_argument(
+        "--pair-verifier", choices=("auto", "ransac", "prior_mean", "bounded"), default="auto"
+    )
+    parser.add_argument("--no-stalled-recovery", action="store_true")
+    parser.add_argument("--match-seed", type=int, help="Match sampling seed; defaults to --seed")
+    parser.add_argument(
+        "--early-depth-priors",
+        type=Path,
+        help="Metric z-depth directory for incremental registration, independent of depth BA",
+    )
+    parser.add_argument(
+        "--early-depth-detail",
+        type=Path,
+        help="Optional PromptDA maps for unstable weak-ray endpoints with a LiDAR anchor",
+    )
+    parser.add_argument(
+        "--early-depth-mode",
+        choices=("seed", "weak", "pnp", "all", "rescue", "coverage"),
+        help="Use rescue to defer depth PnP until visual registration stalls, or coverage "
+        "(default with raw early depth) to retry a partial or failed RGB map.",
+    )
+    parser.add_argument(
+        "--early-depth-guard",
+        action="store_true",
+        help="Reject a BA trial that degrades metric transfer across verified matches",
     )
     parser.add_argument("--prior-iterations", type=int, default=3)
     parser.add_argument(
@@ -118,10 +144,36 @@ def main():
         "with --incremental-prior or --joint-prior-ba.",
     )
     parser.add_argument(
+        "--promptda-priors",
+        type=Path,
+        help="Late PromptDA pose refinement anchored to raw --depth-priors. "
+        "Requires --incremental-prior and enables depth seed retry on incomplete RGB maps.",
+    )
+    parser.add_argument(
+        "--depth-ray-weighted",
+        action="store_true",
+        help="Use propagated RGB and axial depth uncertainties in the metric match BA",
+    )
+    parser.add_argument(
         "--depth-calibrated",
         action="store_true",
         help="Scale depth into the map frame and weight every depth sample by its "
-        "measured relative noise and local depth range",
+        "measured relative noise and local depth range (implies ray weighting)",
+    )
+    parser.add_argument(
+        "--depth-frame-scale",
+        nargs="?",
+        choices=("structure", "all"),
+        const="structure",
+        help="Bounded per-frame depth scale for points and filtering (structure) "
+        "or also pose transfers (all). Implies --depth-calibrated.",
+    )
+    parser.add_argument(
+        "--depth-detail-priors",
+        type=Path,
+        help="Optional RGB-aligned PromptDA directory. Use raw LiDAR for "
+        "--depth-priors. Verifies detail across views for structure BA only "
+        "(implies --depth-frame-scale structure unless all is specified).",
     )
     parser.add_argument("--depth-sigma-m", type=float, default=0.05)
     parser.add_argument(
@@ -141,8 +193,8 @@ def main():
         if args.fix_poses:
             parser.error("--incremental-prior is incompatible with --fix-poses")
         args.init_from_poses = True
-    if args.registration_iterations < 1:
-        parser.error("--registration-iterations must be positive")
+    if args.registration_iterations < 0:
+        parser.error("--registration-iterations must be non-negative")
     if args.output.exists() and (
         not args.output.is_dir() or any(args.output.iterdir())
     ):
@@ -188,7 +240,7 @@ def main():
     matcher = RomaMatcher(
         args.setting,
         args.max_matches,
-        args.seed,
+        args.seed if args.match_seed is None else args.match_seed,
         cache_dir=args.match_cache or args.output / "match-cache",
     )
     summary = reconstruct(
@@ -210,11 +262,21 @@ def main():
         init_from_poses=args.init_from_poses,
         incremental_prior=args.incremental_prior,
         registration_iterations=args.registration_iterations,
+        pair_verifier=args.pair_verifier,
+        recover_stalled=not args.no_stalled_recovery,
         refine_initial_pose=args.refine_initial_pose,
         prior_iterations=args.prior_iterations,
+        early_depth_priors=args.early_depth_priors,
+        early_depth_detail=args.early_depth_detail,
+        early_depth_mode=args.early_depth_mode,
+        early_depth_guard=args.early_depth_guard,
         depth_priors=args.depth_priors,
         depth_sigma_m=args.depth_sigma_m,
+        depth_ray_weighted=args.depth_ray_weighted,
         depth_calibrated=args.depth_calibrated,
+        depth_frame_scale=args.depth_frame_scale,
+        depth_detail_priors=args.depth_detail_priors,
+        promptda_priors=args.promptda_priors,
         joint_prior_ba=args.joint_prior_ba,
         camera_model=args.camera_model,
         single_camera=args.single_camera,

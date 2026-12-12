@@ -34,6 +34,9 @@ def adjust(
     depth_report=None,
     transfers=None,
     depth_calibration=None,
+    depth_detail_priors=None,
+    detail_pairs=None,
+    detail_policy="verified",
 ):
     import pycolmap
 
@@ -53,7 +56,7 @@ def adjust(
     refine_poses = depth_priors is None
     depth_index = np.empty(0, dtype=int)
     if depth_priors is not None:
-        from .depth import complete_track_depths, sample_depth_priors
+        from .depth import complete_track_depths, depth_scale, sample_depth_priors
 
         depth_samples = sample_depth_priors(
             depth_priors,
@@ -67,8 +70,40 @@ def adjust(
             samples = depth_samples
         else:
             samples, spread = depth_samples
+        # Complete and compare observations in one coordinate system, even
+        # when only a scene-wide calibration is available.
+        if depth_calibration is not None:
+            scales = np.array([depth_scale(depth_calibration, im.name) for im in images])[view]
+            samples *= scales
+            spread *= scales
+            if depth_detail_priors is not None:
+                from .depth_detail import refine_structure_depths
+
+                details = refine_structure_depths(
+                    images,
+                    view,
+                    point,
+                    pixels,
+                    xyz,
+                    depth_priors,
+                    depth_detail_priors,
+                    depth_calibration,
+                    detail_pairs,
+                    samples,
+                    spread,
+                    detail_policy,
+                )
+                if depth_report is not None:
+                    depth_report["detail_fusion"] = details
         completed = complete_track_depths(
-            depth_priors, images, view, pixels, point, samples, depth_sigma_m
+            depth_priors,
+            images,
+            view,
+            pixels,
+            point,
+            samples,
+            depth_sigma_m,
+            calibration=depth_calibration,
         )
         if depth_report is not None:
             depth_report["completed_tracks"] = completed
@@ -79,11 +114,10 @@ def adjust(
         if depth_calibration is not None:
             # Depth in the map frame, each sample with its own sigma. Footprints
             # with missing neighbours keep the nominal sigma as their range.
-            measured_depth = measured_depth * depth_calibration["scale"]
             footprint = np.nan_to_num(spread[depth_index], nan=2 * depth_sigma_m)
             depth_sigma_m = np.hypot(
                 depth_calibration["relative_sigma"] * measured_depth,
-                depth_calibration["scale"] * footprint / 2,
+                footprint / 2,
             )
     k = np.array([model.cameras[im.camera_id].params for im in images])[view]
     focal, principal = k[:, :2], k[:, 2:]

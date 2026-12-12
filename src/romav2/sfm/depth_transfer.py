@@ -6,7 +6,13 @@ import numpy as np
 import pycolmap
 from scipy.sparse import coo_matrix
 
-from .depth import sample_depth_spread, sample_stable_depth
+from .depth import (
+    depth_scale,
+    load_metric_depth,
+    sample_array_depth_spread,
+    sample_stable_depth,
+)
+from .depth_detail import anchor_detail
 from .metric_ba import MAX_VISUAL_WEIGHT_PER_IMAGE, _skew
 
 
@@ -16,8 +22,11 @@ def build_transfers(
     directory,
     sigma,
     *,
+    ray_weighted=False,
     pixel_sigma=1.0,
     calibration=None,
+    sampling_seed=None,
+    promptda_priors=None,
 ):
     """3D-3D factors between verified matches with depth at both endpoints.
 
@@ -27,10 +36,12 @@ def build_transfers(
     noise, so the factors use a redescending loss: depth that is several sigma off
     (see-through or specular surfaces) is wrong and must not keep pulling a pose.
     """
+    ray_weighted = ray_weighted or calibration is not None
     index = {im.image_id: i for i, im in enumerate(images)}
     rotation = np.stack([im.cam_from_world().rotation.matrix().T for im in images])
     center = np.stack([im.projection_center() for im in images])
     clouds, pixels, axial = {}, {}, {}
+    detail_views = detail_samples = 0
     rng = np.random.default_rng(0)
     blocks = []
     with pycolmap.Database.open(str(database)) as db:
@@ -44,10 +55,24 @@ def build_transfers(
                 z = sample_stable_depth(path, xy, (cam.width, cam.height), sigma)
                 axial[i] = np.full(len(z), sigma)
             else:
-                z, spread = sample_depth_spread(path, xy, (cam.width, cam.height))
+                size = (cam.width, cam.height)
+                raw = load_metric_depth(path, size)
+                z, spread = sample_array_depth_spread(raw, xy, size)
+                if promptda_priors is not None:
+                    prediction = promptda_priors / f"{im.name}.npy"
+                    if prediction.is_file():
+                        detail = anchor_detail(raw, load_metric_depth(prediction, size))
+                        dz, ds = sample_array_depth_spread(detail, xy, size)
+                        # Allow local detail at mixed cells, but never invent a range
+                        # outside the measured footprint plus the sensor tolerance.
+                        use = np.isfinite(ds) & (np.abs(dz - z) <= spread + 2 * sigma)
+                        z[use], spread[use] = dz[use], ds[use]
+                        detail_views += int(use.any())
+                        detail_samples += int(use.sum())
                 # A footprint that leaves the map has no measured range.
-                z = np.where(np.isfinite(spread), z, np.nan) * calibration["scale"]
-                spread = np.nan_to_num(spread) * calibration["scale"]
+                scale = depth_scale(calibration, im.name)
+                z = np.where(np.isfinite(spread), z, np.nan) * scale
+                spread = np.nan_to_num(spread) * scale
                 # A sloped or broken footprint is less certain, not wrong.
                 axial[i] = np.hypot(calibration["relative_sigma"] * z, spread / 2)
             ray = np.column_stack((cam.cam_from_img(xy), np.ones(len(xy))))
@@ -61,9 +86,15 @@ def build_transfers(
             p, q = db.read_two_view_geometry(a, b).inlier_matches.T
             x, y = clouds[i][p], clouds[j][q]
             diff = x @ rotation[i].T - y @ rotation[j].T + center[i] - center[j]
-            valid = rng.permutation(
-                np.flatnonzero(np.linalg.norm(diff, axis=1) < 4 * np.sqrt(2) * sigma)
-            )
+            good = np.linalg.norm(diff, axis=1) < 4 * np.sqrt(2) * sigma
+            if sampling_seed is None:
+                valid = rng.permutation(np.flatnonzero(good))
+            else:
+                # Paired ablations need a depth-independent match priority.
+                order = np.random.default_rng([sampling_seed, int(key)]).permutation(
+                    len(p)
+                )
+                valid = order[good[order]]
             if not len(valid):
                 continue
             cam = images[i].camera
@@ -77,8 +108,14 @@ def build_transfers(
                     (i, j, x[take], y[take], axial[i][p[take]], axial[j][q[take]])
                 )
     report = {"pairs": len(blocks), "accepted": False}
+    if promptda_priors is not None:
+        report.update(promptda_views=detail_views, promptda_samples=detail_samples)
+        if calibration is None:
+            report["promptda_skipped"] = "insufficient_rgb_anchors"
     if len(blocks) < 4:
         return None, report
+    if sampling_seed is not None:
+        rng = np.random.default_rng(sampling_seed)
     held = set(rng.permutation(len(blocks))[::4])
     src, dst, train = np.concatenate(
         [
@@ -99,7 +136,7 @@ def build_transfers(
     )
     report.update(fit_matches=int(train.sum()), check_matches=int((~train).sum()))
     whitening = None
-    if calibration is not None:
+    if ray_weighted:
         # Propagate optical-axis depth and image-plane noise independently.
         # Freeze the covariance in the world frame at the RGB solution.
         covariance = np.zeros((len(x), 3, 3))
@@ -113,7 +150,11 @@ def build_transfers(
             covariance += jac @ jac.transpose(0, 2, 1)
         whitening = np.linalg.inv(np.linalg.cholesky(covariance))
     report["weighting"] = (
-        "calibrated_ray_covariance" if calibration is not None else "isotropic"
+        "calibrated_ray_covariance"
+        if calibration is not None
+        else "ray_covariance"
+        if ray_weighted
+        else "isotropic"
     )
     return MetricTransfers(
         src,

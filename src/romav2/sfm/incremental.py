@@ -1,6 +1,11 @@
 """Grow a metric reconstruction from a verified pair and pose-only bundle adjustment."""
 
+import json
 from collections import defaultdict
+from dataclasses import replace
+from pathlib import Path
+from shutil import copyfile
+from tempfile import TemporaryDirectory
 
 import numpy as np
 import pycolmap
@@ -8,7 +13,13 @@ from scipy.optimize import least_squares
 from scipy.spatial import Delaunay, QhullError, cKDTree
 from scipy.spatial.transform import Rotation
 
+from .early_depth import EarlyDepth, split_correction
 from .io import write_json
+from .tracks import track_component_sizes
+
+
+class InsufficientRegistrationGeometry(RuntimeError):
+    """No seed could grow a geometrically validated reconstruction."""
 
 
 def _map_observations(model, query_id, references, links):
@@ -72,18 +83,34 @@ def _transfer_landmarks(model, query_id, references, pixels, links, direct):
     return list(observations.values())
 
 
-def _localize(model, query, edges, start, priors, options):
+def _pose_train_mask(xy, seed):
+    # Hold out whole image tiles so nearby dense samples do not straddle the split.
+    _, groups = np.unique(np.floor(xy / 48).astype(int), axis=0, return_inverse=True)
+    order = np.random.default_rng(seed % 2**32).permutation(groups.max() + 1)
+    held_tiles = order[::4]
+    held = np.isin(groups, held_tiles)
+    if 8 * held.sum() < len(groups):
+        # A quarter of the tiles can contain very few observations. Extend the
+        # holdout towards a quarter of the observations before fitting any pose.
+        order = np.r_[held_tiles, np.delete(order, np.s_[::4])]
+        counts = np.cumsum(np.bincount(groups)[order])[:-1]
+        split = np.argmin(np.abs(counts - len(groups) / 4)) + 1
+        held = np.isin(groups, order[:split])
+    return ~held
+
+
+def _localize(model, query, edges, start, priors, options, *, lifted=None):
     limit = options.geometric_max_error
     report = dict(candidates=len(edges), status="insufficient_tracks")
     if len(edges) < 16:
         return None, report
     xy = np.stack([pixel for _, _, pixel in edges])
-    xyz = np.stack([model.point3D(p).xyz for p, _, _ in edges])
-    # Hold out whole image tiles so nearby dense samples do not straddle the split.
-    tiles = np.floor(xy / 48).astype(int)
-    _, groups = np.unique(tiles, axis=0, return_inverse=True)
-    rng = np.random.default_rng((options.seed + query.image_id) % 2**32)
-    train = ~np.isin(groups, rng.permutation(groups.max() + 1)[::4])
+    xyz = (
+        lifted
+        if lifted is not None
+        else np.stack([model.point3D(p).xyz for p, _, _ in edges])
+    )
+    train = _pose_train_mask(xy, options.seed + query.image_id)
     if train.sum() < 8 or (~train).sum() < 3:
         return None, {**report, "status": "poor_image_coverage"}
     est = pycolmap.AbsolutePoseEstimationOptions()
@@ -146,15 +173,17 @@ def _localize(model, query, edges, start, priors, options):
     for name, initial, support in candidates:
         if len(support) < 8:
             continue
-        fit = least_squares(
-            residual,
-            initial,
-            args=(support,),
-            max_nfev=options.registration_iterations + 1,
-        )
-        step = fit.x
+        step, evaluations = initial, 0
+        if options.registration_iterations:
+            fit = least_squares(
+                residual,
+                initial,
+                args=(support,),
+                max_nfev=options.registration_iterations + 1,
+            )
+            step, evaluations = fit.x, fit.nfev
         if not np.isfinite(step).all():
-            trials[name] = dict(status="nonfinite_pose", evaluations=fit.nfev)
+            trials[name] = dict(status="nonfinite_pose", evaluations=evaluations)
             continue
         err = errors(step)
         held = err[~train]
@@ -171,7 +200,7 @@ def _localize(model, query, edges, start, priors, options):
             held_before_px=before,
             held_after_px=held_after,
             inliers=int(inliers.sum()),
-            evaluations=fit.nfev,
+            evaluations=evaluations,
             status="pose_validation_failed",
         )
         trials[name] = details
@@ -225,47 +254,67 @@ def _localize(model, query, edges, start, priors, options):
     return (pose_at(step), [edges[i] for i in np.flatnonzero(inliers)]), report
 
 
-def _rank_seeds(links, initial, names, cache, pixels, min_angle, preferred):
+def _rank_seeds(links, initial, names, cache, pixels, min_angle, max_error, preferred):
+    from .database import _prior_inliers
+
     seeds = []
+    poses = {i: initial.cam_from_world(names[i]) for i in links}
+    cameras = {i: cache.cameras[cache.images[i].camera_id] for i in links}
+    rays = {
+        i: np.column_stack((cameras[i].cam_from_img(pixels[i]), np.ones(len(pixels[i]))))
+        for i in links
+    }
+    min_tangent = np.tan(np.deg2rad(min_angle))
     for a in links:
-        for b, m in links[a].items():
-            if a >= b:
+        for b, matches in links[a].items():
+            if a >= b or len(matches) < 16:
                 continue
-            # A seed needs repeat observations in a third image to grow.
+            relative = poses[b] * poses[a].inverse()
+            if np.linalg.norm(relative.translation) < 1e-9:
+                continue
+            ray_a, ray_b = rays[a][matches[:, 0]], rays[b][matches[:, 1]]
+            rotated = ray_a @ relative.rotation.matrix().T
+            dot = np.sum(rotated * ray_b, axis=1)
+            cross = np.linalg.norm(np.cross(rotated, ray_b), axis=1)
+            angle_ok = (dot > 0) & (cross >= min_tangent * dot)
+            if angle_ok.sum() < 16:
+                continue
+            # A match verified at a different pose may miss its epipolar line
+            # or lie behind the seed cameras at their actual metric poses.
+            consistent, _ = _prior_inliers(
+                relative, ray_a, ray_b, cameras[a].params[:2], cameras[b].params[:2],
+                max_error,
+            )
+            viable = matches[angle_ok & consistent]
             support = defaultdict(set)
             for i, j, idx in ((a, b, 0), (b, a, 1)):
                 for q, mq in links[i].items():
                     if q != j:
-                        support[q].update(mq[np.isin(mq[:, 0], m[:, idx]), 1].tolist())
-            best = max(map(len, support.values()), default=0)
-
-            poses = [initial.cam_from_world(names[i]) for i in (a, b)]
-            rays = []
-            for i, idx, pose in zip((a, b), m.T, poses):
-                camera = cache.cameras[cache.images[i].camera_id]
-                ray = (
-                    np.c_[camera.cam_from_img(pixels[i][idx]), np.ones(len(idx))]
-                    @ pose.rotation.matrix()
-                )
-                rays.append(ray / np.linalg.norm(ray, axis=1)[:, None])
-            angle = np.degrees(
-                np.arctan2(
-                    np.linalg.norm(np.cross(*rays), axis=1),
-                    np.sum(rays[0] * rays[1], axis=1),
+                        repeated = np.isin(mq[:, 0], viable[:, idx])
+                        support[q].update(mq[repeated, 1].tolist())
+            seeds.append(
+                (
+                    set((names[a], names[b])) == set(preferred or ()),
+                    max(map(len, support.values()), default=0),
+                    len(viable),
+                    a,
+                    b,
                 )
             )
-            good = int(((angle >= min_angle) & (angle < 90)).sum())
-            if good >= 16:
-                seeds.append(
-                    (
-                        set((names[a], names[b])) == set(preferred or ()),
-                        best * good / len(m),
-                        good,
-                        a,
-                        b,
-                    )
-                )
     return sorted(seeds, reverse=True)
+
+
+def _restart_seeds(seeds, registered, alternate):
+    # Boundary pairs try to bridge the current map. An interior pair can also
+    # grow a different map because it triangulates landmarks from fresh poses.
+    boundary = [seed for seed in seeds if not set(seed[-2:]) <= registered]
+    boundary.sort(
+        key=lambda seed: (len(registered.intersection(seed[-2:])) == 1, seed),
+        reverse=True,
+    )
+    if alternate is not None and alternate in seeds:
+        return [alternate, *(seed for seed in boundary if seed != alternate)]
+    return boundary
 
 
 def _register_pose(model, image_id, pose):
@@ -286,9 +335,16 @@ def _grow(
     initial,
     priors,
     options,
+    depth=None,
 ):
+    if depth is None and options.early_depth_priors:
+        depth = EarlyDepth(
+            options.early_depth_priors, pixels, options.early_depth_detail
+        )
     order = list(seed_pair)
     details = {}
+    rescue = depth is not None and options.early_depth_mode == "rescue"
+    stalled = False
     while True:
         remaining = set(links).difference(order)
         ranked = [
@@ -302,15 +358,36 @@ def _grow(
             refs.sort(key=lambda i: len(links[i][q]), reverse=True)
             query = model.image(q)
             start = initial.cam_from_world(query.name)
-            edges = _map_observations(model, q, refs, links)
-            solution, detail = _localize(model, query, edges, start, priors, options)
-            detail["source"] = "verified_tracks"
-            if solution is None:
+            solution = None
+            detail = {"status": "insufficient_tracks"}
+            if not stalled:
+                edges = _map_observations(model, q, refs, links)
+                solution, detail = _localize(
+                    model, query, edges, start, priors, options
+                )
+                detail["source"] = "verified_tracks"
+            if not stalled and solution is None:
                 edges = _transfer_landmarks(model, q, refs, pixels, links, edges)
                 solution, detail = _localize(
                     model, query, edges, start, priors, options
                 )
                 detail["source"] = "verified_tracks_and_local_warp"
+            if (
+                solution is None
+                and depth
+                and (stalled or options.early_depth_mode in ("pnp", "all"))
+            ):
+                proposal, evidence = depth.propose(
+                    model, q, refs, links, start, priors, options
+                )
+                if proposal is not None:
+                    solution, detail = (proposal, []), evidence
+                    detail["source"] = "metric_pnp"
+                    if stalled:
+                        detail["after_rgb_stall"] = True
+                elif stalled:
+                    details[query.name]["depth_retry"] = evidence["status"]
+                    continue
             detail["references"] = [names[i] for i in refs]
             details[query.name] = detail
             if solution is None:
@@ -329,17 +406,247 @@ def _grow(
             changed = {
                 p.point3D_id for p in model.images[q].points2D if p.has_point3D()
             }
+            if depth:
+                backed = changed.intersection(depth.backed)
+                if backed:
+                    manager.filter_points3D(options.geometric_max_error, 0.0, backed)
+                    changed -= backed
             manager.filter_points3D(options.geometric_max_error, tri.min_angle, changed)
+            if depth and (
+                options.early_depth_mode in ("weak", "all")
+                or (rescue and (backed or query.num_points3D < 16))
+            ):
+                detail["weak_points"] = [
+                    row
+                    for i in refs[:2]
+                    for row in depth.add_weak(
+                        model,
+                        manager,
+                        i,
+                        q,
+                        links[i][q],
+                        tri.min_angle,
+                        options.geometric_max_error,
+                    )
+                ]
+            if detail["source"] == "metric_pnp" and query.num_points3D < 3:
+                manager.deregister_frame(query.frame_id)
+                detail.update(status="no_map_connection", weak_points=[])
+                continue
             order.append(q)
+            stalled = False
             break
         else:
+            # All visual candidates must fail on the same, unchanged map.
+            # After each rescue give visual registration priority again.
+            if rescue and not stalled and any(strength for strength, _ in ranked):
+                stalled = True
+                continue
             break
     return order, details
 
 
-def incremental_from_priors(
-    db_path, images, sparse, initial, priors, options, preferred=None
+def _bridge_stalled_view(
+    model, order, graph, tri, links, pixels, initial, priors, options
 ):
+    from .registration import _refine_pose
+    from .seed_landmarks import sampson_pixels
+
+    registered = set(order)
+    candidates = sorted(
+        (
+            (sum(len(m) for i, m in adj.items() if i in registered), q)
+            for q, adj in links.items()
+            if q not in registered
+        ),
+        reverse=True,
+    )
+    for _, q in candidates:
+        query = model.image(q)
+        prior = initial.cam_from_world(query.name)
+        neighbors = [(i, m) for i, m in links[q].items() if i in registered]
+        if len(neighbors) < 2:
+            continue
+        # Share the same spatial split across references observing the query.
+        keys = np.unique(np.concatenate([m[:, 0] for _, m in neighbors]))
+        if len(keys) < options.min_matches:
+            continue
+        train = _pose_train_mask(pixels[q][keys], options.seed + q)
+        fit, validation = [], {}
+        for i, matches in neighbors:
+            query_keys, ref_keys = matches.T
+            ref = model.image(i)
+            if (
+                np.linalg.norm(ref.projection_center() - prior.inverse().translation)
+                < 1e-6
+            ):
+                continue
+            xy = ref.camera.cam_from_img(pixels[i][ref_keys])
+            uv = query.camera.cam_from_img(pixels[q][query_keys])
+            a, b = (np.column_stack((v, np.ones(len(v)))) for v in (xy, uv))
+            used = train[np.searchsorted(keys, query_keys)]
+            if used.sum() < 8 or (~used).sum() < 3:
+                continue
+            pose = ref.cam_from_world().inverse()
+            focal = ref.camera.params[:2]
+            fit.append((pose, a[used], b[used], focal))
+            validation[i] = (
+                pose,
+                a[~used],
+                b[~used],
+                focal,
+                query_keys[~used],
+                ref_keys[~used],
+            )
+        if len(fit) < 2:
+            continue
+        result = _refine_pose(
+            fit,
+            query.camera,
+            prior,
+            priors,
+            np.empty((0, 2)),
+            np.empty((0, 3)),
+            options.geometric_max_error,
+            joint_prior_ba=True,
+        )
+        if result is None:
+            continue
+        pose, _ = result
+        delta = pose * prior.inverse()
+        center_step = np.linalg.norm(
+            pose.inverse().translation - prior.inverse().translation
+        )
+        angle = np.rad2deg(delta.rotation.angle())
+        if (
+            center_step > 4 * priors.position_sigma
+            or angle > 4 * priors.rotation_sigma_deg
+        ):
+            continue
+        trial = pycolmap.Reconstruction(model)
+        _register_pose(trial, q, pose)
+        manager = pycolmap.ObservationManager(trial, graph)
+        mapper = pycolmap.IncrementalTriangulator(graph, trial, manager)
+        mapper.triangulate_image(tri, q)
+        im = trial.image(q)
+        ids = {p.point3D_id for p in im.points2D if p.has_point3D()}
+        manager.filter_points3D(options.geometric_max_error, tri.min_angle, ids)
+        # Each supporting edge needs independent tiles, positive triangulated
+        # landmarks shared with that actual reference, and held-out epipolar support.
+        supported = {}
+        accepted_keys = set()
+        for i, (ref, a, b, focal, held_keys, ref_keys) in validation.items():
+            relative = pose * ref
+            err = abs(
+                sampson_pixels(
+                    relative.rotation.matrix(),
+                    relative.translation,
+                    a,
+                    b,
+                    focal,
+                    query.camera.params[:2],
+                )
+            )
+            hits = []
+            for key, ref_key in zip(
+                held_keys[err <= options.geometric_max_error],
+                ref_keys[err <= options.geometric_max_error],
+            ):
+                obs = im.point2D(int(key))
+                if obs.has_point3D() and any(
+                    e.image_id == i and e.point2D_idx == ref_key
+                    for e in trial.point3D(obs.point3D_id).track.elements
+                ):
+                    hits.append(int(key))
+            if len(hits) >= max(3, len(held_keys) * options.geometric_min_inlier_ratio):
+                supported[model.image(i).name] = len(hits)
+                accepted_keys.update(hits)
+        if len(supported) < 2 or len(accepted_keys) < 12:
+            continue
+        uv = pixels[q][sorted(accepted_keys)]
+        spread = np.linalg.svd(uv - uv.mean(axis=0), compute_uv=False)
+        if spread[-1] < options.geometric_max_error * np.sqrt(len(uv)):
+            continue
+        if track_component_sizes(trial) == [len(order) + 1]:
+            return (
+                trial,
+                q,
+                {
+                    "status": "registered",
+                    "source": "multireference_epipolar",
+                    "held_support_by_reference": supported,
+                    "held_inliers": len(accepted_keys),
+                    "references": [model.image(i).name for i in validation],
+                    "inliers": int(im.num_points3D),
+                    "center_update_m": float(center_step),
+                    "rotation_update_deg": float(angle),
+                    "initial_camera_to_world": prior.inverse().matrix().tolist(),
+                    "refined_camera_to_world": pose.inverse().matrix().tolist(),
+                },
+            )
+    return None
+
+
+def _resume_stalled_map(
+    model, order, details, graph, tri, links, pixels, names, initial, priors, options
+):
+    from .metric_ba import adjust
+
+    rounds = []
+    while 3 <= len(order) < len(names):
+        # Keep the last connected map if optimization cannot recover a view.
+        trial = pycolmap.Reconstruction(model)
+        manager = pycolmap.ObservationManager(trial, graph)
+        triangulator = pycolmap.IncrementalTriangulator(graph, trial, manager)
+        report = {"before": len(order), "after": len(order), "accepted": False}
+        rounds.append(report)
+        if not adjust(
+            trial,
+            [trial.image(i) for i in order],
+            priors,
+            np.deg2rad(priors.rotation_sigma_deg),
+            1.0,
+            options.prior_iterations,
+        ):
+            report["reason"] = "bundle_adjustment_did_not_update_map"
+            break
+        report["completed_observations"] = triangulator.complete_all_tracks(tri)
+        report["merged_observations"] = triangulator.merge_all_tracks(tri)
+        report["retriangulated_observations"] = triangulator.retriangulate(tri)
+        manager.filter_all_points3D(options.geometric_max_error, tri.min_angle)
+        if track_component_sizes(trial) != [len(order)]:
+            report["reason"] = "refinement_disconnected_map"
+            break
+
+        extended, retried = _grow(
+            trial,
+            manager,
+            triangulator,
+            tri,
+            order,
+            links,
+            pixels,
+            names,
+            initial,
+            priors,
+            options,
+        )
+        report["after"] = len(extended)
+        if len(extended) == len(order):
+            report["reason"] = "no_additional_validated_views"
+            break
+        if track_component_sizes(trial) != [len(extended)]:
+            report["reason"] = "registration_disconnected_map"
+            break
+        report.update(
+            accepted=True, recovered=[names[i] for i in extended[len(order) :]]
+        )
+        model, order = trial, extended
+        details.update(retried)
+    return model, order, details, rounds
+
+
+def _registration_graph(db_path, options):
     with pycolmap.Database.open(str(db_path)) as db:
         cache = pycolmap.DatabaseCache.create(db, options.min_matches, False, set())
         names = {im.image_id: im.name for im in db.read_all_images()}
@@ -356,7 +663,185 @@ def incremental_from_priors(
     tri = pycolmap.IncrementalTriangulatorOptions()
     tri.ignore_two_view_tracks = False
     tri.random_seed = options.seed
-    seeds = _rank_seeds(links, initial, names, cache, pixels, tri.min_angle, preferred)
+    return cache, names, pixels, links, tri
+
+
+def recover_stalled_views(
+    model, db_path, images, report_path, initial, priors, options
+):
+    cache, names, pixels, links, tri = _registration_graph(db_path, options)
+    report = json.loads(report_path.read_text())
+    by_name = {name: i for i, name in names.items()}
+    order = [by_name[name] for name in report["order"]]
+    report["landmark_registered"] = len(order)
+    while len(order) < len(names):
+        bridge = _bridge_stalled_view(
+            model,
+            order,
+            cache.correspondence_graph,
+            tri,
+            links,
+            pixels,
+            initial,
+            priors,
+            options,
+        )
+        if bridge is None:
+            break
+        trial, q, detail = bridge
+        manager = pycolmap.ObservationManager(trial, cache.correspondence_graph)
+        mapper = pycolmap.IncrementalTriangulator(
+            cache.correspondence_graph, trial, manager
+        )
+        extended, details = _grow(
+            trial,
+            manager,
+            mapper,
+            tri,
+            [*order, q],
+            links,
+            pixels,
+            names,
+            initial,
+            priors,
+            options,
+        )
+        if track_component_sizes(trial) != [len(extended)]:
+            break
+        model, order = trial, extended
+        report["frames"].update(details)
+        report["frames"][names[q]] = detail
+        report["order"] = [names[i] for i in order]
+        write_json(report_path, report)
+    if len(order) > report["landmark_registered"]:
+        model.extract_colors_for_all_images(str(images))
+        model.update_point_3d_errors()
+    return model
+
+
+def _retry_depth_seed(models, db_path, images, sparse, names, initial, priors, options):
+    """On the selected verification graph, break camera-count ties in favor of RGB."""
+    count = models[0].num_reg_images() if models else 0
+    if count == len(names):
+        return models, {"selected": "rgb", "reason": "complete", "rgb": count}
+    with TemporaryDirectory(dir=sparse.parent) as directory:
+        stage = Path(directory) / "sparse"
+        stage.mkdir()
+        try:
+            trial = incremental_from_priors(
+                db_path,
+                images,
+                stage,
+                initial,
+                priors,
+                replace(options, early_depth_mode="seed"),
+            )
+        except InsufficientRegistrationGeometry:
+            return models, {
+                "selected": "rgb" if models else None,
+                "rgb": count,
+                "reason": "failed_seed",
+            }
+        size = trial[0].num_reg_images()
+        decision = {"rgb": count, "seed": size, "selected": "rgb" if models else None}
+        if size > count and track_component_sizes(trial[0]) == [size]:
+            decision["selected"] = "seed"
+            (sparse / "0").mkdir(parents=True, exist_ok=True)
+            copyfile(
+                stage.parent / "incremental_registration.json",
+                sparse.parent / "incremental_registration.json",
+            )
+            return trial, decision
+        return models, decision
+
+
+def register_with_seed_retry(
+    register_rgb, db_path, images, sparse, names, initial, priors, options, stats=None
+):
+    """Run RGB first. A failed candidate must not replace the original report."""
+    rgb_options = replace(
+        options,
+        early_depth_mode="all",
+        early_depth_priors=None,
+        early_depth_guard=False,
+    )
+    try:
+        models, stats, initial = register_rgb(rgb_options)
+    except InsufficientRegistrationGeometry:
+        models = None
+    models, decision = _retry_depth_seed(
+        models, db_path, images, sparse, names, initial, priors, options
+    )
+    selection = sparse.parent / "depth_seed_selection.json"
+    write_json(selection, decision)
+    if models is None:
+        raise InsufficientRegistrationGeometry(
+            f"RGB registration and depth seed retry both failed; see {selection}"
+        )
+    return models, stats, initial
+
+
+def incremental_from_priors(
+    db_path, images, sparse, initial, priors, options, preferred=None
+):
+    if options.early_depth_mode == "coverage":
+        # Direct graph replays bypass the pipeline's pose-selection wrapper.
+        with pycolmap.Database.open(str(db_path)) as database:
+            names = [im.name for im in database.read_all_images()]
+
+        def register_rgb(rgb_options):
+            models = incremental_from_priors(
+                db_path, images, sparse, initial, priors, rgb_options, preferred
+            )
+            return models, None, initial
+
+        return register_with_seed_retry(
+            register_rgb, db_path, images, sparse, names, initial, priors, options
+        )[0]
+
+    cache, names, pixels, links, tri = _registration_graph(db_path, options)
+    graph = cache.correspondence_graph
+    seeds = _rank_seeds(
+        links,
+        initial,
+        names,
+        cache,
+        pixels,
+        tri.min_angle,
+        options.geometric_max_error,
+        preferred,
+    )
+    depth = (
+        EarlyDepth(options.early_depth_priors, pixels, options.early_depth_detail)
+        if options.early_depth_priors
+        else None
+    )
+    seen = {s[-2:] for s in seeds}
+    # If no pair passed the prior angle test, allow a depth correction to
+    # recover a seed. The corrected pair still has to pass normal triangulation.
+    if depth and (
+        options.early_depth_mode in ("weak", "all", "rescue")
+        or (options.early_depth_mode == "seed" and not seeds)
+    ):
+        seeds.extend(
+            sorted(
+                [
+                    (False, 0, len(m), i, j)
+                    for i in links
+                    for j, m in links[i].items()
+                    if i < j and (i, j) not in seen and len(m) >= 16
+                ],
+                reverse=True,
+            )
+        )
+
+    # Give one restart to the pair with the strongest third-view support
+    # after weighting by the fraction of usable seed matches.
+    def weighted_support(seed):
+        _, support, viable, a, b = seed
+        return support * viable / len(links[a][b]), viable, a, b
+
+    alternate = max((s for s in seeds if s[1] > 0), key=weighted_support, default=None)
     attempts = []
     report = dict(
         units="meters",
@@ -367,20 +852,59 @@ def incremental_from_priors(
     best_model = None
     best_order = []
     best_details = {}
+    best_attempt = None
     while seeds:
-        _, _, _, a, b = seeds.pop(0)
+        selected = seeds.pop(0)
+        _, _, _, a, b = selected
+        weighted_retry = bool(attempts) and selected == alternate
+        if selected == alternate:
+            alternate = None
         model = pycolmap.Reconstruction()
         model.load(cache)
         manager = pycolmap.ObservationManager(model, graph)
         triangulator = pycolmap.IncrementalTriangulator(graph, model, manager)
 
-        for i in (a, b):
-            _register_pose(model, i, initial.cam_from_world(names[i]))
+        if depth:
+            depth.backed.clear()
+        first, second = (initial.cam_from_world(names[i]) for i in (a, b))
+        _register_pose(model, a, first)
+        seed_info = {}
+        fallback_seed = (
+            depth
+            and options.early_depth_mode == "rescue"
+            and (selected[2] < 16 or (a, b) not in seen)
+        )
+        if depth and (options.early_depth_mode in ("seed", "all") or fallback_seed):
+            proposal, seed_info = depth.propose(
+                model, b, [a], links, second, priors, options, seed=True
+            )
+            if proposal is not None:
+                first, second = split_correction(first, second, proposal)
+                im = model.image(a)
+                model.frame(im.frame_id).set_cam_from_world(im.camera_id, first)
+        _register_pose(model, b, second)
         triangulator.triangulate_image(tri, b)
         manager.filter_all_points3D(options.geometric_max_error, tri.min_angle)
+        weak = []
+        if depth and (
+            options.early_depth_mode in ("weak", "all")
+            or (options.early_depth_mode == "rescue" and model.num_points3D() < 16)
+        ):
+            weak = depth.add_weak(
+                model,
+                manager,
+                a,
+                b,
+                links[a][b],
+                tri.min_angle,
+                options.geometric_max_error,
+            )
         attempts.append(
             dict(
+                **(dict(depth_seed=seed_info, weak_points=weak) if depth else {}),
                 pair=[names[a], names[b]],
+                weighted_support_restart=weighted_retry,
+                both_in_previous_map=a in best_order and b in best_order,
                 seed_points=model.num_points3D(),
                 baseline_m=float(
                     np.linalg.norm(
@@ -404,27 +928,38 @@ def incremental_from_priors(
             initial,
             priors,
             options,
+            depth=depth,
         )
         attempts[-1]["registered_images"] = len(order)
         if len(order) < 3:
             continue
         if len(order) > len(best_order):
             best_model, best_order, best_details = model, order, details
+            best_attempt = attempts[-1]
         if (
             len(order) == len(names)
             or sum(x.get("registered_images", 0) >= 3 for x in attempts) >= 3
         ):
             break
-        # Restart across the boundary of a stalled map. Each attempt grows one
-        # connected reconstruction and competes on verified coverage.
-        registered = set(best_order)
-        seeds = [seed for seed in seeds if not set(seed[-2:]) <= registered]
-        seeds.sort(
-            key=lambda seed: (len(registered.intersection(seed[-2:])) == 1, seed),
-            reverse=True,
-        )
+        seeds = _restart_seeds(seeds, set(best_order), alternate)
     if best_model is not None:
         model, order, details = best_model, best_order, best_details
+        if options.recover_stalled and len(order) < len(names):
+            best_attempt["registered_before_map_refinement"] = len(order)
+            model, order, details, rounds = _resume_stalled_map(
+                model,
+                order,
+                details,
+                graph,
+                tri,
+                links,
+                pixels,
+                names,
+                initial,
+                priors,
+                options,
+            )
+            best_attempt.update(map_refinement=rounds, registered_images=len(order))
         a, b = order[:2]
         report.update(
             order=[names[i] for i in order],
@@ -434,10 +969,112 @@ def incremental_from_priors(
                 if i not in (a, b)
             },
         )
+        if depth:
+            report["selected_seed"] = best_attempt
         write_json(path, report)
         model.extract_colors_for_all_images(str(images))
         model.update_point_3d_errors()
         (sparse / "0").mkdir(exist_ok=True)
         return {0: model}
     write_json(path, report)
-    raise RuntimeError(f"No seed supported a validated third view; see {path}")
+    raise InsufficientRegistrationGeometry(
+        f"No seed supported a validated third view; see {path}"
+    )
+
+
+def extend_frozen_map(model, db_path, priors, options, *, use_depth=True):
+    """Retry missing frames after BA. Never refit registered cameras or landmarks.
+
+    In each round use only the references registered at its start. Prefer
+    direct or locally transferred observations of the optimized map. When
+    these fail, require a validated depth pose and confirmed map links.
+    """
+    from .early_depth import _error
+
+    cache, names, pixels, links, _ = _registration_graph(db_path, options)
+    model.load(cache)
+    manager = pycolmap.ObservationManager(model, cache.correspondence_graph)
+    depth = EarlyDepth(options.early_depth_priors, pixels) if use_depth else None
+    report = {"before": model.num_reg_images(), "frames": {}}
+    while True:
+        registered = set(model.reg_image_ids())
+        added = 0
+        for q in sorted(set(links) - registered):
+            refs = sorted(
+                registered.intersection(links[q]), key=lambda i: (-len(links[q][i]), i)
+            )
+            if not refs:
+                continue
+            im = model.image(q)
+            start = priors.cam_from_world(names[q])
+            direct = _map_observations(model, q, refs, links)
+            target = np.stack([uv for _, _, uv in direct]) if direct else None
+            xyz = (
+                np.stack([model.point3D(pid).xyz for pid, _, _ in direct])
+                if direct
+                else None
+            )
+            for source in ("verified_tracks", "local_warp", "metric_pnp"):
+                if source == "metric_pnp":
+                    if depth is None:
+                        break
+                    pose, info = depth.propose(
+                        model, q, refs, links, start, priors, options
+                    )
+                else:
+                    edges = (
+                        direct
+                        if source == "verified_tracks"
+                        else _transfer_landmarks(model, q, refs, pixels, links, direct)
+                    )
+                    result, info = _localize(model, im, edges, start, priors, options)
+                    pose = result[0] if result else None
+                info.update(source=source, round_start=len(registered))
+                report["frames"][im.name] = info
+                if pose is None:
+                    continue
+                keep = []
+                if direct:
+                    errors = _error(im.camera, pose, target, xyz)
+                    keep = [
+                        e
+                        for e, err in zip(direct, errors)
+                        if err <= options.geometric_max_error
+                    ]
+                info["map_links"] = len(keep)
+                if len(keep) < 3 and source != "metric_pnp":
+                    info["status"] = "insufficient_map_support"
+                    continue
+                _register_pose(model, q, pose)
+                if len(keep) < 3:
+                    # The reference and query supply metric depth. Allow wide
+                    # rays as well since these points will not enter visual BA.
+                    rows = [
+                        row
+                        for i in refs[:3]
+                        for row in depth.add_weak(
+                            model,
+                            manager,
+                            i,
+                            q,
+                            links[i][q],
+                            180.0,
+                            options.geometric_max_error,
+                        )
+                    ]
+                    info["dual_depth_links"] = len(rows)
+                    if len(rows) < 12:
+                        manager.deregister_frame(im.frame_id)
+                        info["status"] = "insufficient_map_support"
+                        continue
+                else:
+                    for pid, k, _ in keep:
+                        manager.add_observation(pid, pycolmap.TrackElement(q, k))
+                added += 1
+                break
+        if not added:
+            break
+    report["after"] = model.num_reg_images()
+    if report["after"] > report["before"]:
+        model.update_point_3d_errors()
+    return report

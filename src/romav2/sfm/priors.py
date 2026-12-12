@@ -170,12 +170,43 @@ def refine_with_pose_priors(
     preserve_metric_frame=False,
     depth_priors=None,
     depth_sigma_m=0.05,
+    depth_ray_weighted=False,
     depth_calibrated=False,
+    depth_frame_scale=None,
+    depth_detail_priors=None,
+    promptda_priors=None,
     database_path=None,
+    replay_rgb=False,
+    rgb_adjust=None,
+    early_depth_priors=None,
+    early_depth_detail=None,
 ):
     """Refine metric structure and poses with soft center and orientation priors."""
     if iterations < 1:
         raise ValueError("prior refinement iterations must be positive")
+    if promptda_priors is not None:
+        promptda_priors = Path(promptda_priors).resolve()
+        if depth_priors is None or promptda_priors == Path(depth_priors).resolve():
+            raise ValueError("PromptDA requires a separate raw LiDAR directory")
+        depth_calibrated = depth_ray_weighted = True
+    detail_pairs = None
+    if depth_detail_priors is not None:
+        depth_frame_scale = depth_frame_scale or "structure"
+        if depth_priors is None or database_path is None:
+            raise ValueError("Detail fusion requires LiDAR and a verified database")
+        depth_detail_priors = Path(depth_detail_priors)
+        if not depth_detail_priors.is_dir() or depth_detail_priors.resolve() == Path(depth_priors).resolve():
+            raise ValueError("Expected a separate PromptDA depth directory")
+        pair_path = Path(database_path).parent / "pair_statistics.json"
+        if not pair_path.is_file():
+            raise ValueError("Detail fusion requires pair_statistics.json beside the database")
+        detail_pairs = json.loads(pair_path.read_text())
+    if depth_frame_scale not in (None, "structure", "all"):
+        raise ValueError("Unknown per-frame depth scale mode")
+    if depth_frame_scale and depth_priors is None:
+        raise ValueError("Per-frame depth calibration requires depth priors")
+    if replay_rgb and (depth_priors is None or not preserve_metric_frame):
+        raise ValueError("Depth replay requires a completed metric RGB model and depth priors")
     if depth_priors is not None:
         if not joint_prior_ba or database_path is None:
             raise ValueError(
@@ -206,7 +237,9 @@ def refine_with_pose_priors(
             )
         from .metric_ba import adjust
 
-        joint = adjust(model, images, priors, rotation_sigma, pixel_sigma, iterations)
+        joint = replay_rgb or (rgb_adjust or adjust)(
+            model, images, priors, rotation_sigma, pixel_sigma, iterations
+        )
     if not joint:
         _alternate_refinement(
             model,
@@ -220,6 +253,7 @@ def refine_with_pose_priors(
     depth_report = {}
     if depth_priors is not None:
         from .depth import (
+            bound_lidar_scale,
             calibrate_depth,
             filter_free_space,
             prune_depth_inconsistent_tracks,
@@ -227,17 +261,33 @@ def refine_with_pose_priors(
         from .depth_transfer import build_transfers
 
         calibration = None
-        if depth_calibrated:
+        if depth_calibrated or depth_frame_scale:
             # Measured on the RGB solution, before depth moves anything.
-            calibration = calibrate_depth(model, images, depth_priors)
+            calibration = calibrate_depth(
+                model, images, depth_priors, per_frame=depth_frame_scale is not None
+            )
+            if promptda_priors is not None and calibration is not None:
+                depth_report["unbounded_lidar_scale"] = calibration["scale"]
+                calibration = bound_lidar_scale(calibration)
             depth_report["depth_calibration"] = calibration
+            if depth_detail_priors is not None and calibration is None:
+                depth_report["detail_fusion"] = {"skipped": "insufficient_rgb_anchors"}
+        transfer_calibration = calibration
+        if depth_frame_scale:
+            depth_report["depth_frame_scale"] = depth_frame_scale
+            if depth_frame_scale == "structure" and calibration is not None:
+                # Keep pose estimates identical to global calibrated fusion.
+                transfer_calibration = calibration.copy()
+                transfer_calibration.pop("frame_scales")
         factors, transfer_report = build_transfers(
             images,
             database_path,
             depth_priors,
             depth_sigma_m,
+            ray_weighted=depth_ray_weighted,
             pixel_sigma=pixel_sigma,
-            calibration=calibration,
+            calibration=transfer_calibration,
+            promptda_priors=promptda_priors,
         )
         depth_report["depth_transfer"] = transfer_report
         if factors is not None:
@@ -252,7 +302,10 @@ def refine_with_pose_priors(
                 depth_report=transfer_report,
             )
         depth_report["depth_outlier_tracks_removed"] = prune_depth_inconsistent_tracks(
-            model, depth_priors, depth_sigma_m
+            model,
+            depth_priors,
+            depth_sigma_m,
+            calibration=calibration,
         )
         depth_report["depth_structure_updated"] = adjust(
             model,
@@ -265,6 +318,8 @@ def refine_with_pose_priors(
             depth_sigma_m=depth_sigma_m,
             depth_report=depth_report,
             depth_calibration=calibration,
+            depth_detail_priors=depth_detail_priors,
+            detail_pairs=detail_pairs,
         )
     # Pose updates can invalidate the parallax as well as the reprojection test.
     before_points = model.num_points3D()
@@ -272,13 +327,30 @@ def refine_with_pose_priors(
     rejected = pycolmap.ObservationManager(model).filter_all_points3D(
         4 * pixel_sigma, min_angle
     )
+    if early_depth_priors is not None:
+        from .early_depth import restore_weak
+
+        report = json.loads(
+            (Path(database_path).parent / "incremental_registration.json").read_text()
+        )
+        depth_report["weak_points_restored"] = restore_weak(
+            model,
+            early_depth_priors,
+            report,
+            min_angle,
+            4 * pixel_sigma,
+            early_depth_detail,
+        )
     if model.num_points3D() == 0:
-        raise ValueError(
+        raise EmptyRefinedMap(
             "Pose-prior refinement left no valid points; check prior conventions and weights"
         )
     if depth_priors is not None:
         depth_report["free_space_removed"] = filter_free_space(
-            model, depth_priors, depth_sigma_m
+            model,
+            depth_priors,
+            depth_sigma_m,
+            calibration=calibration,
         )
     model.update_point_3d_errors()
     return {
@@ -364,3 +436,55 @@ def _alternate_refinement(
         ba.solver_options.max_num_iterations = 30
         ba.print_summary = False
         pycolmap.bundle_adjustment(model, ba)
+
+
+class EmptyRefinedMap(ValueError):
+    """No point survived the geometric filters after bundle adjustment."""
+
+
+def refine_connected_map(
+    model,
+    priors,
+    *,
+    guard_connectivity=False,
+    transfer_directory=None,
+    transfer_limit=4.0,
+    **kwargs,
+):
+    """Reject the entire BA trial if it destroys a connected early-depth map."""
+    from .tracks import track_component_sizes
+
+    if not guard_connectivity:
+        return model, refine_with_pose_priors(model, priors, **kwargs)
+    trial = pycolmap.Reconstruction(model)
+    scores = None
+    try:
+        result = refine_with_pose_priors(trial, priors, **kwargs)
+    except EmptyRefinedMap:
+        components = []
+    else:
+        components = track_component_sizes(trial)
+        if components == [model.num_reg_images()]:
+            if transfer_directory is not None:
+                from .early_depth import transfer_scores
+
+                scores = transfer_scores(
+                    model,
+                    trial,
+                    transfer_directory,
+                    kwargs["database_path"],
+                    transfer_limit,
+                )
+                result["early_transfer_check"] = scores
+            if not scores or not scores["reject"]:
+                return trial, result
+    if track_component_sizes(model) != [model.num_reg_images()]:
+        raise RuntimeError("Early depth registration did not produce a connected map")
+    return model, {
+        "status": "kept_connected_initial_map",
+        "rejected_ba_component_sizes": components,
+        "rejected_ba_reason": "metric_transfer" if scores else "connectivity",
+        "early_transfer_check": scores,
+        "alignment_scale": 1.0,
+        "solver": "initial_map",
+    }

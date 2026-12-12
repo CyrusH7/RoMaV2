@@ -90,6 +90,10 @@ def test_pair_pose_inside_prior_uncertainty_recovers_valid_matches():
     assert len(local & correct) > 0.97 * len(correct)
     assert len(local - correct) < 0.2 * wrong.sum()
     np.testing.assert_allclose(strict_pose.matrix(), prior_b.matrix())
+    # Two-view correspondences determine translation direction, but not scale.
+    assert np.linalg.norm(local_pose.translation) == pytest.approx(
+        np.linalg.norm(prior_b.translation), rel=1e-4
+    )
     error = local_pose * true_b.inverse()
     assert np.rad2deg(error.rotation.angle()) < 0.2
     # Without refine the prior test is exactly what it was.

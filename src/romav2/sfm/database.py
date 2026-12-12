@@ -111,6 +111,8 @@ def _pair_pose_within_prior(
     """
     rotation, translation, bound = rel.rotation.matrix(), rel.translation, 3.0
 
+    baseline = np.linalg.norm(translation)
+
     def pose(step):
         return (
             Rotation.from_rotvec(sigma_r * step[:3]).as_matrix() @ rotation,
@@ -119,7 +121,12 @@ def _pair_pose_within_prior(
 
     def sampson(step):
         matrix, offset = pose(step)
-        return sampson_pixels(matrix, offset, rays_a, rays_b, focal_a, focal_b)
+        # Epipolar residuals contain no information about baseline length.
+        # Anchor that null direction to the metric prior so arbitrary scale
+        # drift cannot trip the componentwise translation bound.
+        baseline_error = (np.linalg.norm(offset) - baseline) / sigma_p
+        pixels = sampson_pixels(matrix, offset, rays_a, rays_b, focal_a, focal_b)
+        return np.r_[pixels, baseline_error]
 
     step = np.zeros(6)
     # Soft-L1 finds the basin; the redescending loss then ignores outlier matches.
@@ -189,7 +196,13 @@ def _verify_prior_geometry(db, pairs, ids, priors, max_error, refine=False):
 
 
 def verify_database(path, pairs_path, names, pairs, ids, store, options, priors=None):
-    if not options.triangulate_from_priors:
+    verifier = getattr(options, "pair_verifier", "auto")
+    if verifier == "auto":
+        if not options.triangulate_from_priors:
+            verifier = "ransac"
+        else:
+            verifier = "bounded" if options.incremental_prior else "prior_mean"
+    if verifier == "ransac":
         geometry = pycolmap.TwoViewGeometryOptions()
         geometry.min_num_inliers = options.min_matches
         geometry.ransac.random_seed = options.seed
@@ -198,17 +211,15 @@ def verify_database(path, pairs_path, names, pairs, ids, store, options, priors=
         geometry.ransac.min_inlier_ratio = options.geometric_min_inlier_ratio
         pycolmap.verify_matches(str(path), str(pairs_path), geometry)
     with pycolmap.Database.open(str(path)) as db:
-        if options.triangulate_from_priors:
+        if verifier != "ransac":
             with pycolmap.DatabaseTransaction(db):
-                # Incremental registration re-estimates the poses; fixed or directly
-                # triangulated priors must explain the matches exactly as given.
                 _verify_prior_geometry(
                     db,
                     pairs,
                     ids,
                     priors,
                     options.geometric_max_error,
-                    refine=options.incremental_prior,
+                    refine=verifier == "bounded",
                 )
         verified_counts = {
             f"{a} {b}": len(db.read_two_view_geometry(ids[a], ids[b]).inlier_matches)
@@ -219,3 +230,26 @@ def verify_database(path, pairs_path, names, pairs, ids, store, options, priors=
                 db, names, pairs, ids, store
             )
     return verified_counts, filtered_counts, rejected
+
+
+def reuse_verified_database(path, source, pairs, ids):
+    """Import a shared RANSAC graph after checking the correspondence arrays."""
+    with pycolmap.Database.open(str(source)) as shared, pycolmap.Database.open(str(path)) as dest:
+        source_ids = {im.name: im.image_id for im in shared.read_all_images()}
+        if set(source_ids) != set(ids):
+            raise ValueError("Shared verification used a different set of images")
+        for name, image_id in ids.items():
+            other_id = source_ids[name]
+            if not np.array_equal(shared.read_keypoints(other_id), dest.read_keypoints(image_id)):
+                raise ValueError(f"Shared keypoints differ in {name}")
+        counts = {}
+        with pycolmap.DatabaseTransaction(dest):
+            dest.clear_two_view_geometries()
+            for a, b in pairs:
+                src_ids, dst_ids = (source_ids[a], source_ids[b]), (ids[a], ids[b])
+                if not np.array_equal(shared.read_matches(*src_ids), dest.read_matches(*dst_ids)):
+                    raise ValueError(f"Shared matches differ in {a}, {b}")
+                geometry = shared.read_two_view_geometry(*src_ids)
+                dest.write_two_view_geometry(*dst_ids, geometry)
+                counts[f"{a} {b}"] = len(geometry.inlier_matches)
+    return counts, counts, 0
