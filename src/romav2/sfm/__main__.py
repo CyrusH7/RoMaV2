@@ -110,10 +110,23 @@ def main():
         help="Pose-only BA evaluations per candidate; use 0 to validate unrefined candidates",
     )
     parser.add_argument(
-        "--pair-verifier", choices=("auto", "ransac", "prior_mean", "bounded"), default="auto"
+        "--pair-verifier",
+        choices=("auto", "ransac", "prior_mean", "bounded"),
+        default="auto",
     )
-    parser.add_argument("--no-stalled-recovery", action="store_true")
-    parser.add_argument("--match-seed", type=int, help="Match sampling seed; defaults to --seed")
+    parser.add_argument(
+        "--no-stalled-recovery",
+        action="store_true",
+        help="Disable stalled-map recovery during incremental registration",
+    )
+    parser.add_argument(
+        "--no-post-ba-retry",
+        action="store_true",
+        help="Skip the final visual retry of missing views on the frozen PriMo map",
+    )
+    parser.add_argument(
+        "--match-seed", type=int, help="Match sampling seed; defaults to --seed"
+    )
     parser.add_argument(
         "--early-depth-priors",
         type=Path,
@@ -264,6 +277,7 @@ def main():
         registration_iterations=args.registration_iterations,
         pair_verifier=args.pair_verifier,
         recover_stalled=not args.no_stalled_recovery,
+        post_ba_retry=not args.no_post_ba_retry,
         refine_initial_pose=args.refine_initial_pose,
         prior_iterations=args.prior_iterations,
         early_depth_priors=args.early_depth_priors,
@@ -287,7 +301,7 @@ def main():
         geometric_max_trials=args.geometric_max_trials,
         geometric_min_inlier_ratio=args.geometric_min_inlier_ratio,
     )
-    logging.info("Reconstruction summary: %s", summary)
+    logging.getLogger(__name__).info("Reconstruction summary: %s", summary)
 
 
 if __name__ == "__main__":

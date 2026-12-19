@@ -394,6 +394,7 @@ def reconstruct(
     registration_iterations=5,
     pair_verifier="auto",
     recover_stalled=True,
+    post_ba_retry=True,
     shared_verification=None,
     single_camera=False,
     refine_initial_pose=False,
@@ -416,16 +417,23 @@ def reconstruct(
         raw = Path(depth_priors).resolve()
         if (
             early_depth_mode not in (None, "coverage")
-            or (early_depth_priors is not None and Path(early_depth_priors).resolve() != raw)
+            or (
+                early_depth_priors is not None
+                and Path(early_depth_priors).resolve() != raw
+            )
             or early_depth_detail is not None
             or early_depth_guard
             or depth_detail_priors is not None
         ):
-            raise ValueError("Late PromptDA uses raw seed retry without other depth experiments")
+            raise ValueError(
+                "Late PromptDA uses raw seed retry without other depth experiments"
+            )
         early_depth_priors = raw
         depth_calibrated = depth_ray_weighted = True
     if early_depth_mode is None:
-        early_depth_mode = "coverage" if early_depth_priors and not early_depth_detail else "all"
+        early_depth_mode = (
+            "coverage" if early_depth_priors and not early_depth_detail else "all"
+        )
     joint_prior_ba = joint_prior_ba or incremental_prior
     init_from_poses = init_from_poses or incremental_prior
     use_pose_prior = use_pose_prior or fix_poses or init_from_poses
@@ -444,6 +452,7 @@ def reconstruct(
         registration_iterations=registration_iterations,
         pair_verifier=pair_verifier,
         recover_stalled=recover_stalled,
+        post_ba_retry=post_ba_retry,
         single_camera=single_camera,
         refine_initial_pose=refine_initial_pose,
         cell_size=cell_size,
@@ -479,7 +488,9 @@ def reconstruct(
     if shared_verification is not None:
         shared_verification = Path(shared_verification).resolve()
         if pair_verifier != "ransac" or not shared_verification.is_file():
-            raise ValueError("Shared verification requires RANSAC and an existing verified database")
+            raise ValueError(
+                "Shared verification requires RANSAC and an existing verified database"
+            )
     if depth_detail_priors is not None:
         depth_detail_priors = Path(depth_detail_priors).resolve()
         depth_frame_scale = depth_frame_scale or "structure"
@@ -505,9 +516,12 @@ def reconstruct(
                 continue
             if prediction == depth_priors or not any(
                 (prediction / f"{n}.npy").is_file()
-                and (depth_priors / f"{n}.npy").is_file() for n in names
+                and (depth_priors / f"{n}.npy").is_file()
+                for n in names
             ):
-                raise ValueError("Expected separate LiDAR and PromptDA maps with shared frames")
+                raise ValueError(
+                    "Expected separate LiDAR and PromptDA maps with shared frames"
+                )
         if not np.isfinite(depth_sigma_m) or depth_sigma_m <= 0:
             raise ValueError("Depth sigma must be positive and finite")
     if pose_select_k is not None:
@@ -538,7 +552,9 @@ def reconstruct(
             {
                 **asdict(options),
                 "images": str(images),
-                "shared_verification": str(shared_verification) if shared_verification else None,
+                "shared_verification": str(shared_verification)
+                if shared_verification
+                else None,
                 "depth_prior_directory": str(depth_priors) if depth_priors else None,
                 "promptda_directory": str(promptda_priors) if promptda_priors else None,
                 "depth_ray_weighted": depth_ray_weighted,
@@ -625,7 +641,9 @@ def reconstruct(
 
         def verify(geometry_priors, database_path=db_path, match_store=store):
             if shared_verification is not None:
-                return reuse_verified_database(database_path, shared_verification, pairs, ids)
+                return reuse_verified_database(
+                    database_path, shared_verification, pairs, ids
+                )
             return verify_database(
                 database_path,
                 pairs_path,
@@ -770,12 +788,11 @@ def reconstruct(
                         if refinement.get("weak_points_restored"):
                             model.extract_colors_for_all_images(str(images))
                         if incremental_prior:
-                            components = track_component_sizes(model)
-                            refinement["registered_component_sizes"] = components
-                            if len(components) != 1:
-                                raise RuntimeError(
-                                    f"Final BA disconnected the incremental map: {components}"
-                                )
+                            from .incremental import finalize_registration
+
+                            finalize_registration(
+                                model, db_path, names, priors, options, refinement
+                            )
                         refinement.setdefault("status", "refined_in_prior_frame")
                         refinement["initialization"] = (
                             "input_poses" if init_from_poses else "incremental_mapper"

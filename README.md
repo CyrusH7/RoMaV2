@@ -204,6 +204,23 @@ The legacy `--depth-detail-priors` option only refines structure at fixed poses.
 Explicit `--early-depth-priors` alone defaults to `coverage` for raw maps.
 Use `--early-depth-mode all` to replay the earlier experimental configuration.
 
+### PriMo registration after bundle adjustment
+
+With `--incremental-prior`, PriMo retries missing views once after the final
+bundle adjustment (BA) passes the map checks. This also applies to RGB-only
+runs. The retry uses the original camera priors and the optimized landmarks.
+It keeps existing poses and 3D coordinates fixed. Recovered views cannot
+serve as references for other missing views. Local warps can help estimate
+a pose, but registration requires held-out validation and at least three
+direct, verified links to existing landmarks. The retry adds no depth points.
+
+When a retry runs, `incremental_registration.json` records the final camera
+order, the earlier failure under `before_retry` and each new decision.
+`post_ba_retry` in that file and in `sparse/0/prior_refinement.json` lists
+the camera counts and recovered names. Use `--no-post-ba-retry` (Python
+`post_ba_retry=False`) for an ablation. The independent
+`--no-stalled-recovery` flag controls recovery during map growth.
+
 To prepare the Office 100-frame pair list on CPU using noise-free RGB poses:
 
 ```bash

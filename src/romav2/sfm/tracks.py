@@ -103,4 +103,7 @@ def track_component_sizes(model, *, excluded_points=()):
         elements = point.track.elements
         for element in elements[1:]:
             components.merge(elements[0].image_id, element.image_id)
+        # Additional tracks cannot split a fully connected camera graph.
+        if components.n_subsets == 1:
+            break
     return sorted((len(group) for group in components.subsets()), reverse=True)

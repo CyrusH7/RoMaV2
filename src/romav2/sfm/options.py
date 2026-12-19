@@ -34,6 +34,7 @@ class PipelineOptions:
     early_depth_detail: str | None = None
     early_depth_mode: str = "all"
     early_depth_guard: bool = False
+    post_ba_retry: bool = True
 
     @property
     def triangulate_from_priors(self):
@@ -53,7 +54,14 @@ class PipelineOptions:
             raise ValueError("Early depth settings require --early-depth-priors")
         if self.early_depth_priors and not self.incremental_prior:
             raise ValueError("Early depth requires incremental prior registration")
-        if self.early_depth_mode not in ("seed", "weak", "pnp", "all", "rescue", "coverage"):
+        if self.early_depth_mode not in (
+            "seed",
+            "weak",
+            "pnp",
+            "all",
+            "rescue",
+            "coverage",
+        ):
             raise ValueError("Unknown early depth mode")
         if self.incremental_prior and not self.init_from_poses:
             raise ValueError(
@@ -63,7 +71,10 @@ class PipelineOptions:
             raise ValueError("Registration iterations must be non-negative")
         if self.pair_verifier not in ("auto", "ransac", "prior_mean", "bounded"):
             raise ValueError("Unknown pair verifier")
-        if self.pair_verifier in ("prior_mean", "bounded") and not self.triangulate_from_priors:
+        if (
+            self.pair_verifier in ("prior_mean", "bounded")
+            and not self.triangulate_from_priors
+        ):
             raise ValueError("Prior pair verifiers require pose initialization")
         if self.joint_prior_ba and (
             not self.use_pose_prior or not self.fix_intrinsics or self.fix_poses

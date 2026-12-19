@@ -163,7 +163,7 @@ def test_pose_only_ba_corrects_metric_pose_and_rejects_inconsistent_geometry(
     )
 
     # The solver must still consider the other start when a PnP fit is rejected.
-    import romav2.sfm.incremental as incremental
+    from romav2.sfm import incremental
 
     least_squares = incremental.least_squares
 
@@ -281,6 +281,7 @@ def test_local_warp_requires_nearby_verified_samples():
     assert valid.all()
     np.testing.assert_allclose(back, xy[:1])
 
+
 def test_seed_repeat_support_only_counts_triangulatable_landmarks():
     from types import SimpleNamespace
 
@@ -313,6 +314,7 @@ def test_seed_repeat_support_only_counts_triangulatable_landmarks():
         seed = next(item for item in ranked if item[-2:] == (1, 2))
         assert seed[1:3] == (expected, 32)
 
+
 def test_stalled_map_can_retry_a_different_interior_seed_once():
     from romav2.sfm.incremental import _restart_seeds
 
@@ -321,7 +323,158 @@ def test_stalled_map_can_retry_a_different_interior_seed_once():
     distant = (False, 25, 50, 4, 5)
     registered = {1, 2, 3}
     candidates = [distant, interior, boundary]
-    assert _restart_seeds(candidates, registered, interior) == [interior, boundary, distant]
+    assert _restart_seeds(candidates, registered, interior) == [
+        interior,
+        boundary,
+        distant,
+    ]
     assert _restart_seeds(candidates, registered, boundary) == [boundary, distant]
     # Do not resurrect a seed that has already been tried.
-    assert _restart_seeds([distant, boundary], registered, interior) == [boundary, distant]
+    assert _restart_seeds([distant, boundary], registered, interior) == [
+        boundary,
+        distant,
+    ]
+
+
+def test_post_ba_retry_freezes_map_and_uses_original_prior(tmp_path, monkeypatch):
+    from itertools import combinations
+
+    from romav2.sfm import incremental
+
+    images = tmp_path / "images"
+    images.mkdir()
+    names = [f"{i}.png" for i in range(6)]
+    k = np.array([510, 500, 320, 240])
+    points = np.random.default_rng(20).uniform([-1, -1, 4], [1, 1, 6], (150, 3))
+    poses, pixels = {}, {}
+    for i, name in enumerate(names):
+        Image.new("RGB", (640, 480)).save(images / name)
+        pose = np.eye(4)
+        pose[0, 3] = 0.25 * (i - 2)
+        local = points - pose[:3, 3]
+        pixels[name] = local[:, :2] / local[:, 2:] * k[:2] + k[2:]
+        poses[name] = pose
+    # The last camera can only see the omitted view. It must not use a
+    # newly recovered camera as a reference in the same frozen pass.
+    pairs = [*combinations(names[:5], 2), (names[4], names[5])]
+    priors = Priors(dict.fromkeys(names, k), poses)
+    rank = incremental._rank_seeds
+    grow = incremental._grow
+
+    def fixed_seed(links, initial, mapping, *args):
+        seeds = rank(links, initial, mapping, *args)
+        return [s for s in seeds if {mapping[i] for i in s[-2:]} == set(names[:2])]
+
+    def displaced_start(
+        model,
+        manager,
+        tr,
+        tri,
+        seed,
+        links,
+        xy,
+        mapping,
+        initial,
+        priors,
+        options,
+        **kwargs,
+    ):
+        # Simulate a graph initialization outside the 4-sigma position gate.
+        bad = initial.poses[names[4]].copy()
+        bad[0, 3] += 0.25
+        initial = replace(initial, poses={**initial.poses, names[4]: bad})
+        return grow(
+            model,
+            manager,
+            tr,
+            tri,
+            seed,
+            links,
+            xy,
+            mapping,
+            initial,
+            priors,
+            options,
+            **kwargs,
+        )
+
+    monkeypatch.setattr(incremental, "_rank_seeds", fixed_seed)
+    monkeypatch.setattr(incremental, "_grow", displaced_start)
+
+    def run(label, **kwargs):
+        out = tmp_path / label
+        result = reconstruct(
+            images,
+            out,
+            names,
+            pairs,
+            lambda a, b: (pixels[a.name], pixels[b.name], np.ones(len(points))),
+            priors=priors,
+            use_intrinsics_prior=True,
+            fix_intrinsics=True,
+            incremental_prior=True,
+            recover_stalled=False,
+            num_threads=1,
+            prior_iterations=1,
+            **kwargs,
+        )
+        model = pycolmap.Reconstruction(str(out / "sparse/0"))
+        reg = json.loads((out / "incremental_registration.json").read_text())
+        refinement = json.loads((out / "sparse/0/prior_refinement.json").read_text())
+        assert result["models"][0]["registered_images"] == len(reg["order"])
+        assert refinement["registered_component_sizes"] == [model.num_reg_images()]
+        assert reg.get("post_ba_retry") == refinement.get("post_ba_retry")
+        return model, reg
+
+    baseline, original = run("disabled", post_ba_retry=False)
+    assert "post_ba_retry" not in original
+    assert set(original["order"]) == set(names[:4])
+    direct = original["frames"][names[4]]["direct_attempt"]
+    assert direct["pnp_inliers"] > 100
+    assert direct["status"] == "outside_pose_gate"
+    assert direct["pnp_rejection"]["center_delta_m"] > 0.2
+
+    model, reg = run("enabled")
+    assert reg["post_ba_retry"] == {"before": 4, "after": 5, "recovered": [names[4]]}
+    assert reg["order"] == [*original["order"], names[4]]
+    assert reg["frames"][names[5]]["status"] == "no_registered_references"
+    detail = reg["frames"][names[4]]
+    assert detail["before_retry"] == original["frames"][names[4]]
+    assert detail["map_links"] >= 3 and detail["held_inliers"] >= 3
+    np.testing.assert_allclose(detail["initial_camera_to_world"], poses[names[4]][:3])
+    np.testing.assert_allclose(
+        model.find_image_with_name(names[4]).projection_center(),
+        poses[names[4]][:3, 3],
+        atol=1e-3,
+    )
+    assert model.num_points3D() == baseline.num_points3D()
+    for key, point in baseline.points3D.items():
+        np.testing.assert_array_equal(model.point3D(key).xyz, point.xyz)
+    for i in baseline.reg_image_ids():
+        np.testing.assert_array_equal(
+            model.image(i).cam_from_world().matrix(),
+            baseline.image(i).cam_from_world().matrix(),
+        )
+
+
+def test_frozen_retry_rejects_warp_only_support(monkeypatch):
+    from types import SimpleNamespace
+
+    from romav2.sfm import incremental
+
+    # An interpolated keypoint can have an index but no verified association.
+    direct = [(i, i, None) for i in range(3)]
+    interpolated = [(i, i, None) for i in range(3, 30)]
+    model = SimpleNamespace(image=lambda _: SimpleNamespace(name="query"))
+    priors = SimpleNamespace(cam_from_world=lambda _: pycolmap.Rigid3d())
+    monkeypatch.setattr(incremental, "_map_observations", lambda *args: direct)
+    monkeypatch.setattr(
+        incremental,
+        "_visual_pose",
+        lambda *args: ((pycolmap.Rigid3d(), direct[:2] + interpolated), {}),
+    )
+    pose, keep, detail = incremental._frozen_pose(
+        model, 1, [2], {}, {}, priors, None, None
+    )
+    assert pose is None and not keep
+    assert detail == {"status": "insufficient_map_support", "map_links": 2}
